@@ -30,6 +30,8 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
+        # Reason the last provisioning attempt in this hook failed; read by collect-status.
+        self._provision_error: Optional[str] = None
         framework.observe(self.on.seaweedfs_pebble_ready, self._on_pebble_ready)
         framework.observe(
             self.on.seaweedfs_pebble_check_recovered, self._on_check_recovered
@@ -40,6 +42,7 @@ class SeaweedfsK8S(ops.CharmBase):
             self.on["s3-credentials"].relation_created, self._on_s3_relation_created
         )
         framework.observe(self.on.reconcile_action, self._on_reconcile_action)
+        framework.observe(self.on.collect_unit_status, self._on_collect_unit_status)
 
     # Event handlers
 
@@ -50,12 +53,10 @@ class SeaweedfsK8S(ops.CharmBase):
         if not self._provision():
             # Error out so that Juju retries the hook: the workload may just be slow to start.
             raise RuntimeError("Provisioning failed: the S3 endpoint is not reachable")
-        self.unit.status = ops.ActiveStatus()
 
     def _on_check_recovered(self, _: ops.PebbleCheckRecoveredEvent):
         """Create buckets and relation data once the S3 endpoint is back online."""
-        if self._provision():
-            self.unit.status = ops.ActiveStatus()
+        self._provision()
 
     def _on_config_changed(self, _: ops.ConfigChangedEvent):
         """Create the bucket named by the config option."""
@@ -78,7 +79,16 @@ class SeaweedfsK8S(ops.CharmBase):
             event.fail("Cannot connect to the workload container; try again later.")
             return
         self.reconcile()
-        event.set_results({"status": str(self.unit.status)})
+        if self._provision_error:
+            event.fail(self._provision_error)
+
+    def _on_collect_unit_status(self, event: ops.CollectStatusEvent):
+        """Compute the unit status from current state."""
+        if not self._can_connect():
+            event.add_status(ops.WaitingStatus("Waiting for Pebble"))
+        if self._provision_error:
+            event.add_status(ops.MaintenanceStatus(self._provision_error))
+        event.add_status(ops.ActiveStatus())
 
     def reconcile(self):
         """Recreate the world."""
@@ -87,8 +97,7 @@ class SeaweedfsK8S(ops.CharmBase):
 
         self._update_workload()
         self._update_workload_version()
-        if self._provision():
-            self.unit.status = ops.ActiveStatus()
+        self._provision()
 
     # Helpers
 
@@ -120,7 +129,7 @@ class SeaweedfsK8S(ops.CharmBase):
             return True
 
         if not wait_for_s3():
-            self.unit.status = ops.MaintenanceStatus("Waiting for the S3 endpoint")
+            self._provision_error = "Waiting for the S3 endpoint"
             return False
 
         # Create bucket for config option
@@ -150,12 +159,12 @@ class SeaweedfsK8S(ops.CharmBase):
     def try_create_bucket(self, bucket_name: str) -> bool:
         """Create a bucket, returning True on success.
 
-        Returns False and sets unit status if the connection fails.
+        Returns False and records the error if the connection fails.
         """
         try:
             response = create_bucket(bucket_name)
         except ConnectionError as e:
-            self.unit.status = ops.MaintenanceStatus(str(e))
+            self._provision_error = str(e)
             return False
 
         assert (
