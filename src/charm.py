@@ -16,14 +16,9 @@ import ops
 from ops.pebble import APIError, Layer
 
 from config import Config
-from utils import create_bucket
+from utils import create_bucket, wait_for_s3
 
 logger = logging.getLogger(__name__)
-
-
-def hook() -> str:
-    """Return Juju hook name (empty when running an action)."""
-    return os.environ.get("JUJU_HOOK_NAME", "")
 
 
 class SeaweedfsK8S(ops.CharmBase):
@@ -35,13 +30,51 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
+        framework.observe(self.on.seaweedfs_pebble_ready, self._on_pebble_ready)
+        framework.observe(
+            self.on.seaweedfs_pebble_check_recovered, self._on_check_recovered
+        )
+        framework.observe(self.on.config_changed, self._on_config_changed)
+        framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
+        framework.observe(
+            self.on["s3-credentials"].relation_created, self._on_s3_relation_created
+        )
         framework.observe(self.on.reconcile_action, self._on_reconcile_action)
-        self.reconcile()
+
+    # Event handlers
+
+    def _on_pebble_ready(self, _: ops.PebbleReadyEvent):
+        """Configure and start the workload; publish what depends on it."""
+        self._update_workload()
+        self._update_workload_version()
+        if not self._provision():
+            # Error out so that Juju retries the hook: the workload may just be slow to start.
+            raise RuntimeError("Provisioning failed: the S3 endpoint is not reachable")
+        self.unit.status = ops.ActiveStatus()
+
+    def _on_check_recovered(self, _: ops.PebbleCheckRecoveredEvent):
+        """Create buckets and relation data once the S3 endpoint is back online."""
+        if self._provision():
+            self.unit.status = ops.ActiveStatus()
+
+    def _on_config_changed(self, _: ops.ConfigChangedEvent):
+        """Create the bucket named by the config option."""
+        if self.unit.is_leader() and self._can_connect():
+            self.try_create_bucket(self.model.config["bucket"])
+
+    def _on_upgrade_charm(self, _: ops.UpgradeCharmEvent):
+        """Refresh the workload version, if the workload is reachable."""
+        if self._can_connect():
+            self._update_workload_version()
+
+    def _on_s3_relation_created(self, event: ops.RelationCreatedEvent):
+        """Create a bucket for the new relation and publish its credentials."""
+        if self.unit.is_leader() and self._can_connect():
+            self._provision_relation(event.relation)
 
     def _on_reconcile_action(self, event: ops.ActionEvent):
         """Re-run the full reconcile logic, regardless of the triggering event."""
-        container = self.unit.get_container(self.container_name)
-        if not container.can_connect():
+        if not self._can_connect():
             event.fail("Cannot connect to the workload container; try again later.")
             return
         self.reconcile()
@@ -49,43 +82,70 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def reconcile(self):
         """Recreate the world."""
+        if not self._can_connect():
+            return
+
+        self._update_workload()
+        self._update_workload_version()
+        if self._provision():
+            self.unit.status = ops.ActiveStatus()
+
+    # Helpers
+
+    def _can_connect(self) -> bool:
+        return self.unit.get_container(self.container_name).can_connect()
+
+    def _update_workload(self):
+        """Push the workload config, add the pebble layer and replan."""
         container = self.unit.get_container(self.container_name)
-        if not container.can_connect():
-            return
-
-        if hook() in ["install", "remove", "stop"]:
-            return
-
         config = Config().build()
         config_hash = hashlib.sha512(config.encode()).hexdigest()
 
-        container.push(f"{self._config_path}", config, make_dirs=True)
+        container.push(self._config_path, config, make_dirs=True)
         container.add_layer(
             self.container_name, self._pebble_layer(config_hash), combine=True
         )
         container.replan()
 
+    def _update_workload_version(self):
         self.unit.set_workload_version(self._seaweedfs_version or "")
 
-        if self.unit.is_leader():
-            # Create bucket for config option
-            self.try_create_bucket(self.model.config["bucket"])
+    def _provision(self) -> bool:
+        """Create all buckets and publish relation data (leader only).
 
-            # Create bucket per relation
-            for relation in self.model.relations.get("s3-credentials", []):
-                bucket_name = f"{relation.name}-{relation.id}"
+        Waits for the S3 endpoint first, since the workload may still be starting after a replan.
+        Returns False if the S3 endpoint could not be reached.
+        """
+        if not self.unit.is_leader():
+            return True
 
-                if not self.try_create_bucket(bucket_name):
-                    return
+        if not wait_for_s3():
+            self.unit.status = ops.MaintenanceStatus("Waiting for the S3 endpoint")
+            return False
 
-                relation.data[self.app].update({
-                    "endpoint": f"http://{socket.getfqdn()}:8333",
-                    "access-key": "placeholder",
-                    "secret-key": "placeholder",
-                    "bucket": bucket_name,
-                })
+        # Create bucket for config option
+        if not self.try_create_bucket(self.model.config["bucket"]):
+            return False
 
-        self.unit.status = ops.ActiveStatus()
+        # Create bucket per relation
+        for relation in self.model.relations.get("s3-credentials", []):
+            if not self._provision_relation(relation):
+                return False
+        return True
+
+    def _provision_relation(self, relation: ops.Relation) -> bool:
+        """Create the bucket for a relation and publish its data."""
+        bucket_name = f"{relation.name}-{relation.id}"
+        if not self.try_create_bucket(bucket_name):
+            return False
+
+        relation.data[self.app].update({
+            "endpoint": f"http://{socket.getfqdn()}:8333",
+            "access-key": "placeholder",
+            "secret-key": "placeholder",
+            "bucket": bucket_name,
+        })
+        return True
 
     def try_create_bucket(self, bucket_name: str) -> bool:
         """Create a bucket, returning True on success.
