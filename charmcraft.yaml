@@ -85,6 +85,12 @@ config:
         This config option does nothing, because currently the bucket name
         is prescribed by the relation id.
 
+actions:
+  reconcile:
+    description: |
+      Recreate the world: re-run the full reconcile logic (workload config, pebble layer,
+      buckets, relation data) from scratch, regardless of which event triggered it.
+
 # The containers and resources metadata apply to Kubernetes charms only.
 # See https://juju.is/docs/sdk/metadata-reference for a checklist and guidance.
 

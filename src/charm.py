@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 
 
 def hook() -> str:
-    """Return Juju hook name."""
-    return os.environ["JUJU_HOOK_NAME"]
+    """Return Juju hook name (empty when running an action)."""
+    return os.environ.get("JUJU_HOOK_NAME", "")
 
 
 class SeaweedfsK8S(ops.CharmBase):
@@ -35,7 +35,17 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
+        framework.observe(self.on.reconcile_action, self._on_reconcile_action)
         self.reconcile()
+
+    def _on_reconcile_action(self, event: ops.ActionEvent):
+        """Re-run the full reconcile logic, regardless of the triggering event."""
+        container = self.unit.get_container(self.container_name)
+        if not container.can_connect():
+            event.fail("Cannot connect to the workload container; try again later.")
+            return
+        self.reconcile()
+        event.set_results({"status": str(self.unit.status)})
 
     def reconcile(self):
         """Recreate the world."""
