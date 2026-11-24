@@ -4,7 +4,9 @@ import http.client
 import time
 
 
-def create_bucket(bucket_name: str, host: str = "localhost", port: int = 8333) -> http.client.HTTPResponse:
+def create_bucket(
+    bucket_name: str, host: str = "localhost", port: int = 8333
+) -> http.client.HTTPResponse:
     """Create an S3 bucket via the SeaweedFS S3 API.
 
     Args:
