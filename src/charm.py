@@ -2,20 +2,23 @@
 # Copyright 2025 him
 # See LICENSE file for licensing details.
 
-"""Charm the application."""
+"""Charm the application.
 
-import hashlib
+This module is the imperative shell: it fetches facts from the outside world (Juju, Pebble, the
+S3 endpoint, the environment), hands them to the functional core in `core.py`, and applies what
+comes back. Decisions live in the core; keep them out of here.
+"""
+
 import logging
 import os
-import re
 import socket
-from typing import Optional
+from typing import Dict, Tuple
 
 import ops
 from cosl.reconciler import observe_events, reconcilable_events_k8s
-from ops.pebble import APIError, Layer
+from ops.pebble import APIError
 
-from config import Config
+import core
 from utils import create_bucket, wait_for_s3
 
 logger = logging.getLogger(__name__)
@@ -32,14 +35,10 @@ _RECONCILED_EVENTS = (reconcilable_events_k8s - {ops.charm.PebbleReadyEvent}) | 
 class SeaweedfsK8S(ops.CharmBase):
     """Charm the application."""
 
-    container_name = "seaweedfs"
-    _storage_path = "/data"
-    _config_path = "/config/s3.json"
-
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
-        # Why bucket reconciliation failed in this hook (None: it did not); read by collect-status.
-        self._provision_error: Optional[str] = None
+        # What went wrong with the buckets in this hook; read by collect-status.
+        self._failures: Tuple[str, ...] = ()
         framework.observe(self.on.seaweedfs_pebble_ready, self._on_pebble_ready)
         framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
         framework.observe(self.on.reconcile_action, self._on_reconcile_action)
@@ -50,189 +49,121 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _on_pebble_ready(self, _: ops.PebbleReadyEvent):
         """Configure and start the workload, then create the buckets once it is serving."""
-        self._update_workload()
-        self._update_workload_version()
-        if self.unit.is_leader():
-            # The workload may still be starting after the replan, and the reconciler does not
-            # wait. If this times out, bucket creation below records the connection error.
+        self._apply_workload(core.plan_workload(self._fetch_proxy_env()))
+        self._apply_workload_version(core.parse_workload_version(self._fetch_version_probe()))
+
+        requests = core.plan_buckets(self._fetch_bucket_facts())
+        if requests:
+            # The workload may still be starting after the replan; the reconciler does not wait.
             wait_for_s3()
-        self._reconcile_buckets()
-        if self._provision_error:
+        self._settle_buckets(requests)
+
+        verdict = core.pebble_ready_verdict(self._failures)
+        if isinstance(verdict, core.RetryHook):
             # Error out so that Juju retries the hook.
-            raise RuntimeError(f"Provisioning failed: {self._provision_error}")
+            raise RuntimeError(verdict.reason)
 
     def _on_upgrade_charm(self, _: ops.UpgradeCharmEvent):
         """Refresh the workload version, if the workload is reachable."""
         if self._can_connect():
-            self._update_workload_version()
+            self._apply_workload_version(core.parse_workload_version(self._fetch_version_probe()))
 
     def _on_reconcile_event(self, _: ops.EventBase):
         """Reconcile the buckets and relation data; observed on nearly every event."""
-        self._reconcile_buckets()
+        self._settle_buckets(core.plan_buckets(self._fetch_bucket_facts()))
 
     def _on_reconcile_action(self, event: ops.ActionEvent):
         """Re-run the full reconcile logic, regardless of the triggering event."""
-        if not self._can_connect():
-            event.fail("Cannot connect to the workload container; try again later.")
-            return
         self.reconcile()
-        if self._provision_error:
-            event.fail(self._provision_error)
+        state = self._unit_state()
+        if not isinstance(state, core.Healthy):
+            event.fail(state.message)
 
     def _on_collect_unit_status(self, event: ops.CollectStatusEvent):
         """Compute the unit status from current state."""
-        if not self._can_connect():
-            event.add_status(ops.WaitingStatus("Waiting for Pebble"))
-        if self._provision_error:
-            event.add_status(ops.MaintenanceStatus(self._provision_error))
-        event.add_status(ops.ActiveStatus())
+        state = self._unit_state()
+        if isinstance(state, core.WaitingForPebble):
+            event.add_status(ops.WaitingStatus(state.message))
+        elif isinstance(state, core.BucketsFailing):
+            event.add_status(ops.MaintenanceStatus(state.message))
+        else:
+            event.add_status(ops.ActiveStatus())
 
     def reconcile(self):
         """Recreate the world."""
         if not self._can_connect():
             return
 
-        self._update_workload()
-        self._update_workload_version()
-        self._reconcile_buckets()
+        self._apply_workload(core.plan_workload(self._fetch_proxy_env()))
+        self._apply_workload_version(core.parse_workload_version(self._fetch_version_probe()))
+        self._settle_buckets(core.plan_buckets(self._fetch_bucket_facts()))
 
-    # Helpers
+    # Fetch
 
     def _can_connect(self) -> bool:
-        return self.unit.get_container(self.container_name).can_connect()
+        return self.unit.get_container(core.CONTAINER_NAME).can_connect()
 
-    def _update_workload(self):
-        """Push the workload config, add the pebble layer and replan."""
-        container = self.unit.get_container(self.container_name)
-        config = Config().build()
-        config_hash = hashlib.sha512(config.encode()).hexdigest()
-
-        container.push(self._config_path, config, make_dirs=True)
-        container.add_layer(
-            self.container_name, self._pebble_layer(config_hash), combine=True
-        )
-        container.replan()
-
-    def _update_workload_version(self):
-        self.unit.set_workload_version(self._seaweedfs_version or "")
-
-    def _reconcile_buckets(self):
-        """Create all buckets and publish relation data (leader only).
-
-        Cheap and idempotent, so it runs on every observed event. Stops at the first failure and
-        records it in `_provision_error` for collect-status.
-        """
-        self._provision_error = None
-        if not self.unit.is_leader() or not self._can_connect():
-            return
-
-        # Create bucket for config option
-        if not self.try_create_bucket(self.model.config["bucket"]):
-            return
-
-        # Create bucket per relation
-        for relation in self.model.relations["s3-credentials"]:
-            if not relation.active:  # relation-broken: still listed, but going away
-                continue
-
-            bucket_name = f"{relation.name}-{relation.id}"
-            if not self.try_create_bucket(bucket_name):
-                return
-
-            relation.data[self.app].update({
-                "endpoint": f"http://{socket.getfqdn()}:8333",
-                "access-key": "placeholder",
-                "secret-key": "placeholder",
-                "bucket": bucket_name,
-            })
-
-    def try_create_bucket(self, bucket_name: str) -> bool:
-        """Create a bucket, returning True on success (or if it already exists).
-
-        Returns False and records the reason in `_provision_error` otherwise.
-        """
-        try:
-            response = create_bucket(bucket_name)
-        except ConnectionError as e:
-            self._provision_error = f"S3 endpoint unreachable: {e}"
-            return False
-
-        if not (
-            200 <= response.status < 300 or  # success
-            response.status == 409  # conflict: already exists
-        ):
-            self._provision_error = f"Cannot create bucket {bucket_name!r}: HTTP {response.status}"
-            return False
-        return True
-
-    def _pebble_layer(self, sentinel: str) -> Layer:
-        """Construct the Pebble layer information.
-
-        Args:
-            sentinel: A value indicative of a change that should prompt a replan.
-        """
-        layer = Layer(
-            {
-                "summary": "seaweedfs-k8s layer",
-                "description": "seaweedfs-k8s layer",
-                "services": {
-                    self.container_name: {
-                        "override": "replace",
-                        "summary": "seaweedfs-k8s service",
-                        "command": (
-                            "/usr/bin/weed server -filer -filer.maxMB=64 "
-                            f"-dir={self._storage_path} "
-                            f"-s3 -s3.config={self._config_path} "
-                            "-ip.bind=0.0.0.0 "
-                            "-master.electionTimeout 1s "
-                            "-master.volumeSizeLimitMB=1024 "
-                            "-volume.max=0"
-                        ),
-                        "startup": "enabled",
-                        "environment": {
-                            "_config_hash": sentinel,  # Restarts the service via pebble replan
-                            "https_proxy": os.environ.get("JUJU_CHARM_HTTPS_PROXY", ""),
-                            "http_proxy": os.environ.get("JUJU_CHARM_HTTP_PROXY", ""),
-                            "no_proxy": os.environ.get("JUJU_CHARM_NO_PROXY", ""),
-                            "WEED_MASTER_VOLUME_GROWTH_COPY_OTHER": "1",
-                            "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1",
-                            "WEED_MASTER_VOLUME_GROWTH_COPY_2": "1",
-                            "WEED_MASTER_VOLUME_GROWTH_COPY_3": "1",
-                        },
-                    },
-                },
-                "checks": {
-                    "s3-online": {
-                        "override": "replace",
-                        "level": "ready",
-                        "threshold": 1,  # we do not want to miss a potential "recovered" event!
-                        "http": {
-                            "url": "http://localhost:8333",
-                        },
-                    },
-                },
-            }
+    def _fetch_proxy_env(self) -> core.ProxyEnv:
+        return core.ProxyEnv(
+            https=os.environ.get("JUJU_CHARM_HTTPS_PROXY", ""),
+            http=os.environ.get("JUJU_CHARM_HTTP_PROXY", ""),
+            no_proxy=os.environ.get("JUJU_CHARM_NO_PROXY", ""),
         )
 
-        return layer
-
-    @property
-    def _seaweedfs_version(self) -> Optional[str]:
-        """Returns the workload version."""
+    def _fetch_version_probe(self) -> core.VersionProbe:
+        container = self.unit.get_container(core.CONTAINER_NAME)
         try:
-            container = self.unit.get_container(self.container_name)
             version_output, _ = container.exec(
                 ["/usr/bin/weed", "version"], timeout=30
             ).wait_output()
         except APIError:
-            return None
+            return core.VersionUnavailable()
+        return core.VersionOutput(version_output)
 
-        # Output looks like this:
-        # version 30GB 3.97 76452ab59 linux amd64
-        result = re.search(r"version.*\s(\d+\.\d+\.?\d*)", version_output)
-        if result is None:
-            return result
-        return result.group(1)
+    def _fetch_bucket_facts(self) -> core.BucketFacts:
+        return core.BucketFacts(
+            is_leader=self.unit.is_leader(),
+            pebble_reachable=self._can_connect(),
+            config_bucket=str(self.model.config["bucket"]),
+            relations=tuple(
+                core.RelationFact(id=relation.id, name=relation.name, active=relation.active)
+                for relation in self.model.relations[core.RELATION_NAME]
+            ),
+            endpoint_host=socket.getfqdn(),
+        )
+
+    def _unit_state(self) -> core.UnitState:
+        return core.unit_state(pebble_reachable=self._can_connect(), failures=self._failures)
+
+    # Apply
+
+    def _apply_workload(self, plan: core.WorkloadPlan):
+        container = self.unit.get_container(core.CONTAINER_NAME)
+        container.push(plan.config_path, plan.config_text, make_dirs=True)
+        container.add_layer(plan.layer_label, plan.layer, combine=True)
+        container.replan()
+
+    def _apply_workload_version(self, version: core.WorkloadVersion):
+        self.unit.set_workload_version(version.label)
+
+    def _settle_buckets(self, requests: Tuple[core.BucketRequest, ...]):
+        """Create the requested buckets, publish the relation data of those that exist."""
+        settlement = core.settle(tuple(self._attempt_bucket(request) for request in requests))
+
+        relations_by_id = {
+            relation.id: relation for relation in self.model.relations[core.RELATION_NAME]
+        }
+        for publication in settlement.publications:
+            data: Dict[str, str] = dict(publication.data)
+            relations_by_id[publication.relation_id].data[self.app].update(data)
+        self._failures = settlement.failures
+
+    def _attempt_bucket(self, request: core.BucketRequest) -> core.Attempt:
+        try:
+            response = create_bucket(request.name)
+        except ConnectionError as e:
+            return core.Attempt(request, core.NoReply(str(e)))
+        return core.Attempt(request, core.HttpReply(response.status))
 
 
 if __name__ == "__main__":  # pragma: nocover
