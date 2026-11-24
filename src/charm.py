@@ -12,12 +12,21 @@ import socket
 from typing import Optional
 
 import ops
+from cosl.reconciler import observe_events, reconcilable_events_k8s
 from ops.pebble import APIError, Layer
 
 from config import Config
 from utils import create_bucket, wait_for_s3
 
 logger = logging.getLogger(__name__)
+
+
+# Events on which the buckets are reconciled: what cosl suggests for k8s charms, except
+# `pebble-ready` (its handler waits for the S3 endpoint first), plus `upgrade-charm` (so that the
+# status is recomputed after an upgrade too).
+_RECONCILED_EVENTS = (reconcilable_events_k8s - {ops.charm.PebbleReadyEvent}) | {
+    ops.charm.UpgradeCharmEvent
+}
 
 
 class SeaweedfsK8S(ops.CharmBase):
@@ -27,61 +36,39 @@ class SeaweedfsK8S(ops.CharmBase):
     _storage_path = "/data"
     _config_path = "/config/s3.json"
 
-    # Push status: outcome of the last provisioning attempt per artifact (error key -> reason).
-    # Lost on charm upgrade, so `upgrade-charm` recalculates it.
-    _stored = ops.StoredState()
-
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
-        self._stored.set_default(provision_errors={})
+        # Why bucket reconciliation failed in this hook (None: it did not); read by collect-status.
+        self._provision_error: Optional[str] = None
         framework.observe(self.on.seaweedfs_pebble_ready, self._on_pebble_ready)
-        framework.observe(
-            self.on.seaweedfs_pebble_check_recovered, self._on_check_recovered
-        )
-        framework.observe(self.on.config_changed, self._on_config_changed)
         framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
-        framework.observe(
-            self.on["s3-credentials"].relation_created, self._on_s3_relation_created
-        )
-        framework.observe(
-            self.on["s3-credentials"].relation_broken, self._on_s3_relation_broken
-        )
         framework.observe(self.on.reconcile_action, self._on_reconcile_action)
         framework.observe(self.on.collect_unit_status, self._on_collect_unit_status)
+        observe_events(self, _RECONCILED_EVENTS, self._on_reconcile_event)
 
     # Event handlers
 
     def _on_pebble_ready(self, _: ops.PebbleReadyEvent):
-        """Configure and start the workload; publish what depends on it."""
+        """Configure and start the workload, then create the buckets once it is serving."""
         self._update_workload()
         self._update_workload_version()
-        if not self._provision():
-            # Error out so that Juju retries the hook: the workload may just be slow to start.
-            raise RuntimeError("Provisioning failed: the S3 endpoint is not reachable")
-
-    def _on_check_recovered(self, _: ops.PebbleCheckRecoveredEvent):
-        """Create buckets and relation data once the S3 endpoint is back online."""
-        self._provision()
-
-    def _on_config_changed(self, _: ops.ConfigChangedEvent):
-        """Create the bucket named by the config option."""
-        if self.unit.is_leader() and self._can_connect():
-            self.try_create_bucket(self.model.config["bucket"], "config-bucket")
+        if self.unit.is_leader():
+            # The workload may still be starting after the replan, and the reconciler does not
+            # wait. If this times out, bucket creation below records the connection error.
+            wait_for_s3()
+        self._reconcile_buckets()
+        if self._provision_error:
+            # Error out so that Juju retries the hook.
+            raise RuntimeError(f"Provisioning failed: {self._provision_error}")
 
     def _on_upgrade_charm(self, _: ops.UpgradeCharmEvent):
-        """Recalculate what the upgrade wiped: the workload version and the stored status."""
+        """Refresh the workload version, if the workload is reachable."""
         if self._can_connect():
             self._update_workload_version()
-            self._provision()
 
-    def _on_s3_relation_created(self, event: ops.RelationCreatedEvent):
-        """Create a bucket for the new relation and publish its credentials."""
-        if self.unit.is_leader() and self._can_connect():
-            self._provision_relation(event.relation)
-
-    def _on_s3_relation_broken(self, event: ops.RelationBrokenEvent):
-        """Forget the provisioning error of the departed relation."""
-        self._stored.provision_errors.pop(f"relation-{event.relation.id}", None)
+    def _on_reconcile_event(self, _: ops.EventBase):
+        """Reconcile the buckets and relation data; observed on nearly every event."""
+        self._reconcile_buckets()
 
     def _on_reconcile_action(self, event: ops.ActionEvent):
         """Re-run the full reconcile logic, regardless of the triggering event."""
@@ -89,15 +76,15 @@ class SeaweedfsK8S(ops.CharmBase):
             event.fail("Cannot connect to the workload container; try again later.")
             return
         self.reconcile()
-        if error := self._provision_error_message():
-            event.fail(error)
+        if self._provision_error:
+            event.fail(self._provision_error)
 
     def _on_collect_unit_status(self, event: ops.CollectStatusEvent):
         """Compute the unit status from current state."""
         if not self._can_connect():
             event.add_status(ops.WaitingStatus("Waiting for Pebble"))
-        if error := self._provision_error_message():
-            event.add_status(ops.MaintenanceStatus(error))
+        if self._provision_error:
+            event.add_status(ops.MaintenanceStatus(self._provision_error))
         event.add_status(ops.ActiveStatus())
 
     def reconcile(self):
@@ -107,7 +94,7 @@ class SeaweedfsK8S(ops.CharmBase):
 
         self._update_workload()
         self._update_workload_version()
-        self._provision()
+        self._reconcile_buckets()
 
     # Helpers
 
@@ -129,71 +116,53 @@ class SeaweedfsK8S(ops.CharmBase):
     def _update_workload_version(self):
         self.unit.set_workload_version(self._seaweedfs_version or "")
 
-    def _provision_error_message(self) -> Optional[str]:
-        """Return the stored provisioning errors as one message, or None if there are none."""
-        errors = self._stored.provision_errors
-        if not errors:
-            return None
-        return "; ".join(errors[key] for key in sorted(errors))
-
-    def _provision(self) -> bool:
+    def _reconcile_buckets(self):
         """Create all buckets and publish relation data (leader only).
 
-        Waits for the S3 endpoint first, since the workload may still be starting after a replan.
-        Recomputes the stored provisioning errors from scratch.
-        Returns False if the S3 endpoint could not be reached.
+        Cheap and idempotent, so it runs on every observed event. Stops at the first failure and
+        records it in `_provision_error` for collect-status.
         """
-        self._stored.provision_errors = {}
-        if not self.unit.is_leader():
-            return True
-
-        if not wait_for_s3():
-            self._stored.provision_errors["s3-endpoint"] = "Waiting for the S3 endpoint"
-            return False
+        self._provision_error = None
+        if not self.unit.is_leader() or not self._can_connect():
+            return
 
         # Create bucket for config option
-        if not self.try_create_bucket(self.model.config["bucket"], "config-bucket"):
-            return False
+        if not self.try_create_bucket(self.model.config["bucket"]):
+            return
 
         # Create bucket per relation
-        for relation in self.model.relations.get("s3-credentials", []):
-            if not self._provision_relation(relation):
-                return False
-        return True
+        for relation in self.model.relations["s3-credentials"]:
+            if not relation.active:  # relation-broken: still listed, but going away
+                continue
 
-    def _provision_relation(self, relation: ops.Relation) -> bool:
-        """Create the bucket for a relation and publish its data."""
-        bucket_name = f"{relation.name}-{relation.id}"
-        if not self.try_create_bucket(bucket_name, f"relation-{relation.id}"):
-            return False
+            bucket_name = f"{relation.name}-{relation.id}"
+            if not self.try_create_bucket(bucket_name):
+                return
 
-        relation.data[self.app].update({
-            "endpoint": f"http://{socket.getfqdn()}:8333",
-            "access-key": "placeholder",
-            "secret-key": "placeholder",
-            "bucket": bucket_name,
-        })
-        return True
+            relation.data[self.app].update({
+                "endpoint": f"http://{socket.getfqdn()}:8333",
+                "access-key": "placeholder",
+                "secret-key": "placeholder",
+                "bucket": bucket_name,
+            })
 
-    def try_create_bucket(self, bucket_name: str, error_key: str) -> bool:
-        """Create a bucket, returning True on success.
+    def try_create_bucket(self, bucket_name: str) -> bool:
+        """Create a bucket, returning True on success (or if it already exists).
 
-        Records the outcome in the stored provisioning errors under `error_key`:
-        the reason on connection failure, nothing on success.
+        Returns False and records the reason in `_provision_error` otherwise.
         """
         try:
             response = create_bucket(bucket_name)
         except ConnectionError as e:
-            self._stored.provision_errors[error_key] = str(e)
+            self._provision_error = f"S3 endpoint unreachable: {e}"
             return False
-        # A successful call proves the endpoint is up.
-        self._stored.provision_errors.pop("s3-endpoint", None)
-        self._stored.provision_errors.pop(error_key, None)
 
-        assert (
+        if not (
             200 <= response.status < 300 or  # success
             response.status == 409  # conflict: already exists
-        )
+        ):
+            self._provision_error = f"Cannot create bucket {bucket_name!r}: HTTP {response.status}"
+            return False
         return True
 
     def _pebble_layer(self, sentinel: str) -> Layer:
