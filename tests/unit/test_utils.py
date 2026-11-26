@@ -9,8 +9,7 @@ import socket
 import threading
 import time
 
-import pytest
-
+import core
 import utils
 
 
@@ -34,7 +33,7 @@ def s3_server(port: int, status: int = 200):
 
         do_GET = do_PUT = _answer  # noqa: N815 (`http.server` dispatches on these names)
 
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
     server = http.server.HTTPServer(("localhost", port), Handler)
@@ -66,6 +65,23 @@ def silent_server(port: int, hang_up_after: float = 2.0):
         yield
 
 
+@contextlib.contextmanager
+def garbage_server(port: int):
+    """Accept one connection and answer with something that is not HTTP."""
+    with socket.socket() as sock:
+        sock.bind(("localhost", port))
+        sock.listen()
+
+        def accept_then_babble():
+            conn, _ = sock.accept()
+            with conn:
+                conn.recv(1024)
+                conn.sendall(b"this is not http\r\n\r\n")
+
+        threading.Thread(target=accept_then_babble, daemon=True).start()
+        yield
+
+
 # --- create_bucket -------------------------------------------------------------------------
 
 
@@ -74,28 +90,49 @@ def test_create_bucket_puts_the_bucket_name():
     with s3_server(port) as requests:
         response = utils.create_bucket("my-bucket", port=port)
 
-    assert response.status == 200
+    assert response == core.HttpReply(200)
     assert requests == [("PUT", "/my-bucket")]
 
 
-def test_create_bucket_returns_error_statuses_instead_of_raising():
+def test_create_bucket_escapes_the_bucket_name():
+    # A name that is not a URL path must not make the request fail with an exception.
+    port = free_port()
+    with s3_server(port) as requests:
+        response = utils.create_bucket("my bucket/x", port=port)
+
+    assert response == core.HttpReply(200)
+    assert requests == [("PUT", "/my%20bucket%2Fx")]
+
+
+def test_create_bucket_returns_error_statuses():
     port = free_port()
     with s3_server(port, status=500):
-        assert utils.create_bucket("b", port=port).status == 500
+        assert utils.create_bucket("b", port=port) == core.HttpReply(500)
 
 
-def test_create_bucket_raises_when_the_connection_is_refused():
-    with pytest.raises(ConnectionRefusedError):
-        utils.create_bucket("b", port=free_port())
+def test_create_bucket_reports_a_refused_connection():
+    response = utils.create_bucket("b", port=free_port())
+
+    assert isinstance(response, core.NoReply)
+    assert "refused" in response.reason.lower()
 
 
-def test_create_bucket_gives_up_on_an_endpoint_that_never_answers():
+def test_create_bucket_reports_an_endpoint_that_never_answers():
     port = free_port()
     started = time.monotonic()
-    with silent_server(port), pytest.raises(TimeoutError):
-        utils.create_bucket("b", port=port, timeout=0.2)
+    with silent_server(port):
+        response = utils.create_bucket("b", port=port, timeout=0.2)
 
+    assert isinstance(response, core.NoReply)
     assert time.monotonic() - started < 5
+
+
+def test_create_bucket_reports_an_endpoint_that_speaks_no_http():
+    port = free_port()
+    with garbage_server(port):
+        response = utils.create_bucket("b", port=port)
+
+    assert isinstance(response, core.NoReply)
 
 
 # --- wait_for_s3 ---------------------------------------------------------------------------
@@ -105,16 +142,18 @@ def test_wait_returns_at_once_when_the_endpoint_is_up():
     port = free_port()
     with s3_server(port):
         started = time.monotonic()
-        utils.wait_for_s3(port=port, timeout=10, interval=0.1)
+        response = utils.wait_for_s3(port=port, timeout=10, interval=0.1)
 
+    assert response == core.HttpReply(200)
     assert time.monotonic() - started < 2
 
 
 def test_any_http_status_counts_as_up():
     port = free_port()
     with s3_server(port, status=403) as requests:
-        utils.wait_for_s3(port=port, timeout=10, interval=0.1)
+        response = utils.wait_for_s3(port=port, timeout=10, interval=0.1)
 
+    assert response == core.HttpReply(403)
     assert requests == [("GET", "/")]
 
 
@@ -129,15 +168,26 @@ def test_wait_sees_an_endpoint_that_comes_up_late():
 
     thread = threading.Thread(target=start_late, daemon=True)
     thread.start()
-    utils.wait_for_s3(port=port, timeout=10, interval=0.1)
+    response = utils.wait_for_s3(port=port, timeout=10, interval=0.1)
 
+    assert response == core.HttpReply(200)
     assert 0.4 < time.monotonic() - started < 5
     thread.join()
 
 
-def test_wait_gives_up_after_the_timeout_without_raising():
+def test_wait_gives_up_after_the_timeout_and_says_why():
     started = time.monotonic()
 
-    utils.wait_for_s3(port=free_port(), timeout=0.5, interval=0.1)
+    response = utils.wait_for_s3(port=free_port(), timeout=0.5, interval=0.1)
 
+    assert isinstance(response, core.NoReply)
     assert 0.4 < time.monotonic() - started < 5
+
+
+def test_wait_tries_once_even_with_no_time_to_wait():
+    port = free_port()
+    with s3_server(port) as requests:
+        response = utils.wait_for_s3(port=port, timeout=0)
+
+    assert response == core.HttpReply(200)
+    assert requests == [("GET", "/")]

@@ -37,7 +37,9 @@ In this charm, the same principle holds, but the name of a relation's bucket is 
    app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
 
 The `bucket` config option (default: `default-bucket`) names an additional bucket, which the leader
-unit creates if it does not exist. It does not affect the per-relation buckets.
+unit creates if it does not exist. It does not affect the per-relation buckets. The name must be a
+valid S3 bucket name (3-63 lowercase letters, digits, hyphens or dots, starting and ending with a
+letter or digit); an invalid name puts the unit in blocked status.
 
 ## Usage example
 Here's a sample bundle

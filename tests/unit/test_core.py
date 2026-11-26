@@ -4,6 +4,7 @@
 # Tests of the functional core (src/core.py): plain input -> output, no mocks, no `ops` runtime.
 
 import hashlib
+import json
 
 import pytest
 from ops.pebble import Layer
@@ -13,23 +14,55 @@ import core
 PROXY = core.ProxyEnv(https="https://proxy:1", http="http://proxy:2", no_proxy="a,b")
 
 
+def layer_of(plan):
+    return json.loads(plan.layer_json)
+
+
+# --- Plan of a hook ------------------------------------------------------------------------
+
+
+def unit(leader=True, pebble=True):
+    return core.UnitFacts(
+        leadership=core.Leader() if leader else core.NotLeader(),
+        pebble=core.Connected() if pebble else core.WaitingForPebble(),
+    )
+
+
+def test_a_leader_with_pebble_reconciles():
+    assert core.plan_hook(unit()) == core.Reconcile()
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [unit(leader=False), unit(pebble=False), unit(leader=False, pebble=False)],
+)
+def test_a_unit_that_cannot_act_skips(facts):
+    assert core.plan_hook(facts) == core.Skip()
+
+
 # --- Workload plan -------------------------------------------------------------------------
 
 
 def test_workload_layer_is_a_valid_pebble_layer():
-    layer = Layer(core.plan_workload(PROXY).layer)
+    layer = Layer(core.plan_workload(PROXY).layer_json)
     assert list(layer.services) == ["seaweedfs"]
     assert list(layer.checks) == ["s3-online"]
 
 
+def test_workload_layer_is_deep_sorted():
+    # The same layer must always give the same text, or pebble restarts the workload.
+    text = core.plan_workload(PROXY).layer_json
+    assert text == json.dumps(json.loads(text), sort_keys=True)
+
+
 def test_workload_command_uses_the_config_and_storage_paths():
-    command = core.plan_workload(PROXY).layer["services"]["seaweedfs"]["command"]
+    command = layer_of(core.plan_workload(PROXY))["services"]["seaweedfs"]["command"]
     assert "-s3.config=/config/s3.json" in command
     assert "-dir=/data" in command
 
 
 def test_workload_environment_carries_proxy_settings():
-    env = core.plan_workload(PROXY).layer["services"]["seaweedfs"]["environment"]
+    env = layer_of(core.plan_workload(PROXY))["services"]["seaweedfs"]["environment"]
     assert (env["https_proxy"], env["http_proxy"], env["no_proxy"]) == (
         "https://proxy:1",
         "http://proxy:2",
@@ -40,14 +73,14 @@ def test_workload_environment_carries_proxy_settings():
 def test_workload_restarts_when_the_config_changes():
     # The config hash is in the service environment, so a new config means a new layer.
     plan = core.plan_workload(PROXY)
-    env = plan.layer["services"]["seaweedfs"]["environment"]
+    env = layer_of(plan)["services"]["seaweedfs"]["environment"]
     assert env["_config_hash"] == hashlib.sha512(plan.config_text.encode()).hexdigest()
 
 
 def test_workload_check_fails_on_the_first_failure():
     # threshold=1: otherwise a short outage never fires `check-failed`, and so never
     # `check-recovered`.
-    check = core.plan_workload(PROXY).layer["checks"]["s3-online"]
+    check = layer_of(core.plan_workload(PROXY))["checks"]["s3-online"]
     assert check["threshold"] == 1
     assert check["http"]["url"] == "http://localhost:8333"
 
@@ -80,53 +113,90 @@ def test_unparsable_output_gives_unknown_version(output):
 
 
 def make_facts(**overrides):
-    facts = {
-        "pebble_reachable": True,
-        "config_bucket": "default-bucket",
-        "relations": (),
-        "endpoint_host": "swfs-0.svc",
-    }
+    facts = {"config_bucket": "default-bucket", "relations": ()}
     facts.update(overrides)
     return core.BucketFacts(**facts)
 
 
 def relation(id, active=True):
-    return core.RelationFact(id=id, name="s3-credentials", active=active)
+    return core.RelationFact(
+        id=id, name="s3-credentials", active=active, endpoint_host="swfs-0.svc"
+    )
 
 
-def test_unreachable_pebble_plans_nothing():
-    assert core.plan_buckets(make_facts(pebble_reachable=False, relations=(relation(1),))) == ()
+def names(plan):
+    return [request.name for request in plan.requests]
 
 
 def test_config_bucket_is_always_planned_first():
-    requests = core.plan_buckets(make_facts(relations=(relation(7),)))
-    assert requests[0] == core.ConfigBucket("default-bucket")
+    plan = core.plan_buckets(make_facts(relations=(relation(7),)))
+    assert plan.requests[0] == core.ConfigBucket("default-bucket")
+    assert plan.invalid == ()
 
 
 def test_each_active_relation_gets_a_bucket_named_after_it():
-    requests = core.plan_buckets(make_facts(relations=(relation(3), relation(8))))
-    assert [r.name for r in requests] == [
-        "default-bucket",
-        "s3-credentials-3",
-        "s3-credentials-8",
-    ]
+    plan = core.plan_buckets(make_facts(relations=(relation(3), relation(8))))
+    assert names(plan) == ["default-bucket", "s3-credentials-3", "s3-credentials-8"]
 
 
 def test_departing_relations_are_skipped():
-    requests = core.plan_buckets(make_facts(relations=(relation(1), relation(2, active=False))))
-    assert [r.name for r in requests] == ["default-bucket", "s3-credentials-1"]
+    plan = core.plan_buckets(make_facts(relations=(relation(1), relation(2, active=False))))
+    assert names(plan) == ["default-bucket", "s3-credentials-1"]
 
 
 def test_relation_data_contract():
-    (_, request) = core.plan_buckets(make_facts(relations=(relation(4),)))
+    plan = core.plan_buckets(make_facts(relations=(relation(4),)))
+    request = plan.requests[1]
     assert isinstance(request, core.RelationBucket)
     assert request.relation_id == 4
-    assert request.data == {
+    assert request.credentials.to_databag() == {
         "endpoint": "http://swfs-0.svc:8333",
         "access-key": "placeholder",
         "secret-key": "placeholder",
         "bucket": "s3-credentials-4",
     }
+
+
+def test_relation_data_keys_are_sorted():
+    request = core.plan_buckets(make_facts(relations=(relation(4),))).requests[1]
+    assert isinstance(request, core.RelationBucket)
+    keys = list(request.credentials.to_databag())
+    assert keys == sorted(keys)
+
+
+@pytest.mark.parametrize("name", ["default-bucket", "abc", "my.bucket-1", "a" * 63, "0a0"])
+def test_valid_config_bucket_names_are_planned(name):
+    plan = core.plan_buckets(make_facts(config_bucket=name))
+    assert plan.requests == (core.ConfigBucket(name),)
+    assert plan.invalid == ()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "ab",
+        "a" * 64,
+        "My-Bucket",
+        "my bucket",
+        "my_bucket",
+        "a/b",
+        "-abc",
+        "abc-",
+        ".abc",
+        "a..b",
+    ],
+)
+def test_invalid_config_bucket_names_are_not_planned(name):
+    plan = core.plan_buckets(make_facts(config_bucket=name, relations=(relation(1),)))
+    assert names(plan) == ["s3-credentials-1"]  # the relation buckets are not held back
+    assert plan.invalid == (core.InvalidName(name),)
+
+
+def test_invalid_name_says_what_is_wrong():
+    message = core.InvalidName("my bucket").message
+    assert message.startswith("Invalid bucket name 'my bucket': ")
+    assert "lowercase" in message
 
 
 # --- Judging a bucket attempt --------------------------------------------------------------
@@ -138,39 +208,61 @@ def test_bucket_exists_after_success_or_conflict(status):
     assert core.judge_bucket(attempt) == core.BucketReady()
 
 
-@pytest.mark.parametrize("status", [199, 300, 301, 400, 403, 404, 500, 503])
-def test_other_statuses_fail_with_the_status_in_the_reason(status):
-    attempt = core.Attempt(core.ConfigBucket("b"), core.HttpReply(status))
-    assert core.judge_bucket(attempt) == core.BucketFailed(
-        f"Cannot create bucket 'b': HTTP {status}"
-    )
+@pytest.mark.parametrize("status", [500, 502, 503, 599])
+def test_server_errors_may_heal(status):
+    request = core.ConfigBucket("b")
+    attempt = core.Attempt(request, core.HttpReply(status))
+    assert core.judge_bucket(attempt) == core.ServerError(request, status)
 
 
-def test_no_reply_fails_with_the_cause():
-    attempt = core.Attempt(core.ConfigBucket("b"), core.NoReply("refused"))
-    assert core.judge_bucket(attempt) == core.BucketFailed("S3 endpoint unreachable: refused")
+@pytest.mark.parametrize("status", [199, 300, 301, 400, 403, 404])
+def test_other_statuses_are_refusals(status):
+    request = core.ConfigBucket("b")
+    attempt = core.Attempt(request, core.HttpReply(status))
+    assert core.judge_bucket(attempt) == core.Rejected(request, status)
+
+
+def test_no_reply_is_unreachable_with_the_cause():
+    request = core.ConfigBucket("b")
+    attempt = core.Attempt(request, core.NoReply("refused"))
+    assert core.judge_bucket(attempt) == core.Unreachable(request, "refused")
+
+
+def test_failures_say_what_went_wrong():
+    request = core.ConfigBucket("b")
+    assert core.Unreachable(request, "refused").message == "S3 endpoint unreachable: refused"
+    assert core.ServerError(request, 503).message == "Cannot create bucket 'b': HTTP 503"
+    assert core.Rejected(request, 403).message == "Cannot create bucket 'b': HTTP 403"
 
 
 # --- Settling a batch of attempts ----------------------------------------------------------
 
+NO_PLAN = core.BucketPlan(requests=(), invalid=())
+
 
 def relation_bucket(id):
-    name = f"s3-credentials-{id}"
-    return core.RelationBucket(name, id, {"bucket": name})
+    credentials = core.S3Credentials(
+        endpoint="http://swfs-0.svc:8333",
+        access_key="a",
+        secret_key="s",
+        bucket=f"s3-credentials-{id}",
+    )
+    return core.RelationBucket(id, credentials)
 
 
 def test_settle_nothing():
-    assert core.settle(()) == core.Settlement(publications=(), failures=())
+    assert core.settle(NO_PLAN, ()) == core.Settlement(publications=(), failures=())
 
 
 def test_settle_publishes_each_relation_bucket_that_exists():
     one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
+        NO_PLAN,
         (
             core.Attempt(core.ConfigBucket("b"), core.HttpReply(200)),
             core.Attempt(one, core.HttpReply(200)),
             core.Attempt(two, core.HttpReply(409)),
-        )
+        ),
     )
     assert settlement.publications == (one, two)
     assert settlement.failures == ()
@@ -179,50 +271,128 @@ def test_settle_publishes_each_relation_bucket_that_exists():
 def test_settle_does_not_publish_for_a_bucket_that_failed():
     one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
+        NO_PLAN,
         (
             core.Attempt(one, core.NoReply("refused")),
             core.Attempt(two, core.HttpReply(200)),
-        )
+        ),
     )
     assert settlement.publications == (two,)
+    assert settlement.failures == (core.Unreachable(one, "refused"),)
 
 
-def test_settle_reports_each_distinct_failure_once_sorted():
+def test_settle_lets_a_later_attempt_replace_an_earlier_one():
+    one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
+        NO_PLAN,
         (
-            core.Attempt(core.ConfigBucket("b"), core.NoReply("refused")),
-            core.Attempt(relation_bucket(1), core.NoReply("refused")),
-            core.Attempt(relation_bucket(2), core.HttpReply(500)),
-        )
+            core.Attempt(one, core.NoReply("refused")),
+            core.Attempt(two, core.HttpReply(200)),
+            core.Attempt(one, core.HttpReply(200)),  # the retry
+        ),
     )
-    assert settlement.failures == (
-        "Cannot create bucket 's3-credentials-2': HTTP 500",
-        "S3 endpoint unreachable: refused",
+    assert settlement.publications == (one, two)
+    assert settlement.failures == ()
+
+
+def test_settle_reports_the_names_that_were_never_attempted():
+    plan = core.BucketPlan(requests=(), invalid=(core.InvalidName("a b"),))
+    settlement = core.settle(plan, ())
+    assert settlement.failures == (core.InvalidName("a b"),)
+
+
+# --- Retrying ------------------------------------------------------------------------------
+
+
+def settlement_of(*failures):
+    return core.Settlement(publications=(), failures=failures)
+
+
+def test_nothing_failed_nothing_to_retry():
+    assert core.next_retry(settlement_of(), 0) == core.GiveUp()
+
+
+def test_only_the_buckets_that_may_heal_are_retried():
+    one, two, three = relation_bucket(1), relation_bucket(2), relation_bucket(3)
+    step = core.next_retry(
+        settlement_of(
+            core.Unreachable(one, "refused"),
+            core.Rejected(two, 403),
+            core.ServerError(three, 503),
+            core.InvalidName("a b"),
+        ),
+        0,
     )
+    assert step == core.RetryNow(requests=(one, three), number=1, delay=core.BUCKET_RETRY_DELAY)
+
+
+def test_a_refusal_is_not_retried():
+    failures = (core.Rejected(core.ConfigBucket("b"), 403), core.InvalidName("a b"))
+    assert core.next_retry(settlement_of(*failures), 0) == core.GiveUp()
+
+
+def test_retries_are_numbered_and_limited():
+    failure = core.Unreachable(core.ConfigBucket("b"), "refused")
+    numbers = []
+    for done in range(core.BUCKET_RETRIES + 1):
+        step = core.next_retry(settlement_of(failure), done)
+        numbers.append(step.number if isinstance(step, core.RetryNow) else None)
+    assert numbers == [1, 2, 3, None]
+
+
+def test_retry_message_counts_the_retries():
+    failure = core.Unreachable(core.ConfigBucket("b"), "refused")
+    step = core.next_retry(settlement_of(failure), 1)
+    assert isinstance(step, core.RetryNow)
+    assert step.message == "Retrying bucket creation (2/3)"
 
 
 # --- Unit state ----------------------------------------------------------------------------
 
-
-def state(is_leader=True, pebble_reachable=True, failures=()):
-    return core.unit_state(
-        is_leader=is_leader, pebble_reachable=pebble_reachable, failures=failures
-    )
+REFUSED = core.Unreachable(core.ConfigBucket("b"), "refused")
+FORBIDDEN = core.Rejected(core.ConfigBucket("b"), 403)
 
 
 def test_a_non_leader_is_not_supported_whatever_else_is_going_on():
-    assert state(is_leader=False, pebble_reachable=False, failures=("boom",)) == core.NotLeader()
+    state = core.unit_state(unit(leader=False, pebble=False), (REFUSED, FORBIDDEN))
+    assert state == core.NotLeader()
 
 
 def test_no_pebble_beats_bucket_failures():
-    assert state(pebble_reachable=False, failures=("boom",)) == core.WaitingForPebble()
+    assert core.unit_state(unit(pebble=False), (REFUSED,)) == core.WaitingForPebble()
 
 
-def test_bucket_failures_are_reported():
-    result = state(failures=("a", "b"))
-    assert result == core.BucketsFailing(("a", "b"))
-    assert result.message == "a; b"
+def test_an_unreachable_endpoint_is_waited_for():
+    state = core.unit_state(unit(), (REFUSED,))
+    assert state == core.WaitingForS3((REFUSED,))
+    assert isinstance(state, core.WaitingForS3)
+    assert state.message == "S3 endpoint unreachable: refused"
+
+
+def test_a_refusal_needs_an_admin():
+    state = core.unit_state(unit(), (FORBIDDEN,))
+    assert state == core.BucketsRejected((FORBIDDEN,))
+    assert isinstance(state, core.BucketsRejected)
+    assert state.message == "Cannot create bucket 'b': HTTP 403"
+
+
+def test_an_invalid_name_needs_an_admin():
+    invalid = core.InvalidName("a b")
+    assert core.unit_state(unit(), (invalid,)) == core.BucketsRejected((invalid,))
+
+
+def test_a_refusal_beats_an_unreachable_endpoint():
+    state = core.unit_state(unit(), (REFUSED, FORBIDDEN))
+    assert state == core.BucketsRejected((FORBIDDEN,))
+
+
+def test_the_same_failure_is_reported_once_and_in_order():
+    other = core.Unreachable(core.ConfigBucket("c"), "refused")
+    server = core.ServerError(core.ConfigBucket("d"), 503)
+    state = core.unit_state(unit(), (server, REFUSED, other))
+    assert isinstance(state, core.WaitingForS3)
+    assert state.message == "Cannot create bucket 'd': HTTP 503; S3 endpoint unreachable: refused"
 
 
 def test_healthy_when_pebble_is_up_and_nothing_failed():
-    assert state() == core.Healthy()
+    assert core.unit_state(unit(), ()) == core.Healthy()

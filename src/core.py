@@ -6,6 +6,7 @@ applies the results.
 """
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,76 @@ RELATION_NAME = "s3-credentials"
 STORAGE_PATH = "/data"
 CONFIG_PATH = "/config/s3.json"
 S3_PORT = 8333
+
+# Bucket creation is retried this many times after the first attempt, pausing in between.
+BUCKET_RETRIES = 3
+BUCKET_RETRY_DELAY = 1.0  # seconds
+
+# ---------------------------------------------------------------------------------------------
+# Unit facts and the plan of a hook
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Leader:
+    """This unit is the leader."""
+
+
+@dataclass(frozen=True)
+class NotLeader:
+    """Scaling is not supported: only the leader unit does anything."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return "Scaling not supported: only the leader unit is active"
+
+
+Leadership = Leader | NotLeader
+
+
+@dataclass(frozen=True)
+class Connected:
+    """The workload container is reachable."""
+
+
+@dataclass(frozen=True)
+class WaitingForPebble:
+    """The workload container is not reachable."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return "Waiting for Pebble"
+
+
+PebbleConnection = Connected | WaitingForPebble
+
+
+@dataclass(frozen=True)
+class UnitFacts:
+    """What is known about the unit in this hook, whatever the event."""
+
+    leadership: Leadership
+    pebble: PebbleConnection
+
+
+@dataclass(frozen=True)
+class Reconcile:
+    """Configure and start the workload, wait until it serves, then create the buckets."""
+
+
+@dataclass(frozen=True)
+class Skip:
+    """Do nothing: this unit cannot act now."""
+
+
+def plan_hook(unit: UnitFacts) -> Skip | Reconcile:
+    """Return what to do in this hook, whatever the event: reconcile, if the unit can."""
+    if isinstance(unit.leadership, NotLeader) or isinstance(unit.pebble, WaitingForPebble):
+        return Skip()
+    return Reconcile()
+
 
 # ---------------------------------------------------------------------------------------------
 # Workload: config file and pebble layer
@@ -37,7 +108,7 @@ class WorkloadPlan:
     """What to write to the workload container, before a replan."""
 
     config_text: str
-    layer: dict[str, Any]
+    layer_json: str  # deep-sorted, so that an unchanged layer never restarts the workload
 
 
 def plan_workload(proxy: ProxyEnv) -> WorkloadPlan:
@@ -45,7 +116,8 @@ def plan_workload(proxy: ProxyEnv) -> WorkloadPlan:
     config_text = Config().build()
     # Changing the config must restart the service: the hash goes into its environment.
     config_hash = hashlib.sha512(config_text.encode()).hexdigest()
-    return WorkloadPlan(config_text=config_text, layer=_layer(config_hash, proxy))
+    layer_json = json.dumps(_layer(config_hash, proxy), sort_keys=True)
+    return WorkloadPlan(config_text=config_text, layer_json=layer_json)
 
 
 def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
@@ -132,7 +204,7 @@ def parse_workload_version(output: str) -> WorkloadVersion:
 
 
 # ---------------------------------------------------------------------------------------------
-# Buckets and relation data
+# Buckets and relation data: what to create
 # ---------------------------------------------------------------------------------------------
 
 
@@ -143,16 +215,34 @@ class RelationFact:
     id: int
     name: str
     active: bool  # False while the relation is being broken: still listed, but going away
+    endpoint_host: str  # the host at which the related app reaches the S3 endpoint
 
 
 @dataclass(frozen=True)
 class BucketFacts:
     """Everything the bucket decisions depend on."""
 
-    pebble_reachable: bool
     config_bucket: str
     relations: tuple[RelationFact, ...]
-    endpoint_host: str
+
+
+@dataclass(frozen=True)
+class S3Credentials:
+    """The relation data of one relation: where its bucket is, and how to get in."""
+
+    endpoint: str
+    access_key: str
+    secret_key: str
+    bucket: str
+
+    def to_databag(self) -> dict[str, str]:
+        """Return the relation data to publish, with sorted keys."""
+        return {
+            "access-key": self.access_key,
+            "bucket": self.bucket,
+            "endpoint": self.endpoint,
+            "secret-key": self.secret_key,
+        }
 
 
 @dataclass(frozen=True)
@@ -166,32 +256,70 @@ class ConfigBucket:
 class RelationBucket:
     """The bucket of one relation, and the relation data to publish once the bucket exists."""
 
-    name: str
     relation_id: int
-    data: dict[str, str]
+    credentials: S3Credentials
+
+    @property
+    def name(self) -> str:
+        """Return the name of the bucket."""
+        return self.credentials.bucket
 
 
 BucketRequest = ConfigBucket | RelationBucket
 
+_BUCKET_NAME_RULE = (
+    "use 3-63 lowercase letters, digits, hyphens or dots, starting and ending with a letter "
+    "or digit"
+)
+_BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 
-def plan_buckets(facts: BucketFacts) -> tuple[BucketRequest, ...]:
-    """Return the buckets to create; empty while the workload container is unreachable."""
-    if not facts.pebble_reachable:
-        return ()
 
-    requests: list[BucketRequest] = [ConfigBucket(facts.config_bucket)]
+@dataclass(frozen=True)
+class InvalidName:
+    """The `bucket` config option is not a valid S3 bucket name, so no request was made."""
+
+    name: str
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return f"Invalid bucket name {self.name!r}: {_BUCKET_NAME_RULE}"
+
+
+@dataclass(frozen=True)
+class BucketPlan:
+    """The buckets to create, and the names that cannot be created at all."""
+
+    requests: tuple[BucketRequest, ...]
+    invalid: tuple[InvalidName, ...]
+
+
+def plan_buckets(facts: BucketFacts) -> BucketPlan:
+    """Return the buckets to create: the config one first, then one per active relation."""
+    requests: list[BucketRequest] = []
+    invalid: list[InvalidName] = []
+
+    if _BUCKET_NAME.fullmatch(facts.config_bucket) and ".." not in facts.config_bucket:
+        requests.append(ConfigBucket(facts.config_bucket))
+    else:
+        invalid.append(InvalidName(facts.config_bucket))
+
     for relation in facts.relations:
         if not relation.active:
             continue
-        name = f"{relation.name}-{relation.id}"
-        data = {
-            "endpoint": f"http://{facts.endpoint_host}:{S3_PORT}",
-            "access-key": "placeholder",
-            "secret-key": "placeholder",
-            "bucket": name,
-        }
-        requests.append(RelationBucket(name, relation.id, data))
-    return tuple(requests)
+        credentials = S3Credentials(
+            endpoint=f"http://{relation.endpoint_host}:{S3_PORT}",
+            access_key="placeholder",
+            secret_key="placeholder",
+            bucket=f"{relation.name}-{relation.id}",
+        )
+        requests.append(RelationBucket(relation.id, credentials))
+    return BucketPlan(tuple(requests), tuple(invalid))
+
+
+# ---------------------------------------------------------------------------------------------
+# Buckets and relation data: what came of it
+# ---------------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -208,7 +336,7 @@ class NoReply:
     reason: str
 
 
-BucketResponse = HttpReply | NoReply
+S3Response = HttpReply | NoReply
 
 
 @dataclass(frozen=True)
@@ -216,7 +344,7 @@ class Attempt:
     """A bucket request, and what came back."""
 
     request: BucketRequest
-    response: BucketResponse
+    response: S3Response
 
 
 @dataclass(frozen=True)
@@ -225,20 +353,63 @@ class BucketReady:
 
 
 @dataclass(frozen=True)
-class BucketFailed:
-    """The bucket could not be created."""
+class Unreachable:
+    """The S3 endpoint did not answer. It may well be starting."""
 
+    request: BucketRequest
     reason: str
 
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return f"S3 endpoint unreachable: {self.reason}"
 
-def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailed:
+
+@dataclass(frozen=True)
+class ServerError:
+    """The S3 endpoint answered with a server error. It may well be starting."""
+
+    request: BucketRequest
+    status: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return _cannot_create(self.request, self.status)
+
+
+@dataclass(frozen=True)
+class Rejected:
+    """The S3 endpoint refused to create the bucket, and will go on refusing."""
+
+    request: BucketRequest
+    status: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return _cannot_create(self.request, self.status)
+
+
+def _cannot_create(request: BucketRequest, status: int) -> str:
+    return f"Cannot create bucket {request.name!r}: HTTP {status}"
+
+
+TransientFailure = Unreachable | ServerError  # trying again may help
+PermanentFailure = InvalidName | Rejected  # an admin has to act
+BucketFailure = TransientFailure | PermanentFailure
+
+
+def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailure:
     """Decide whether a bucket creation attempt left the bucket in place."""
-    response = attempt.response
+    request, response = attempt.request, attempt.response
     if isinstance(response, NoReply):
-        return BucketFailed(f"S3 endpoint unreachable: {response.reason}")
+        return Unreachable(request, response.reason)
     if 200 <= response.status < 300 or response.status == 409:  # 409: already exists
         return BucketReady()
-    return BucketFailed(f"Cannot create bucket {attempt.request.name!r}: HTTP {response.status}")
+    if response.status >= 500:
+        return ServerError(request, response.status)
+    return Rejected(request, response.status)
 
 
 @dataclass(frozen=True)
@@ -246,20 +417,56 @@ class Settlement:
     """What to publish, and what went wrong, once the buckets were attempted."""
 
     publications: tuple[RelationBucket, ...]  # the relation buckets that exist
-    failures: tuple[str, ...]  # distinct, sorted
+    failures: tuple[BucketFailure, ...]
 
 
-def settle(attempts: tuple[Attempt, ...]) -> Settlement:
-    """Turn bucket creation attempts into relation data to publish and failures to report."""
-    publications: list[RelationBucket] = []
-    failures: set[str] = set()
+def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
+    """Turn bucket creation attempts into relation data to publish and failures to report.
+
+    A later attempt at a request replaces the earlier ones.
+    """
+    latest: dict[BucketRequest, S3Response] = {}
     for attempt in attempts:
-        verdict = judge_bucket(attempt)
-        if isinstance(verdict, BucketFailed):
-            failures.add(verdict.reason)
-        elif isinstance(attempt.request, RelationBucket):
-            publications.append(attempt.request)
-    return Settlement(tuple(publications), tuple(sorted(failures)))
+        latest[attempt.request] = attempt.response
+
+    publications: list[RelationBucket] = []
+    failures: list[BucketFailure] = list(plan.invalid)
+    for request, response in latest.items():
+        verdict = judge_bucket(Attempt(request, response))
+        if not isinstance(verdict, BucketReady):
+            failures.append(verdict)
+        elif isinstance(request, RelationBucket):
+            publications.append(request)
+    return Settlement(tuple(publications), tuple(failures))
+
+
+@dataclass(frozen=True)
+class RetryNow:
+    """Pause, then attempt these buckets again."""
+
+    requests: tuple[BucketRequest, ...]
+    number: int  # 1 for the first retry
+    delay: float  # seconds to pause before the retry
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin while waiting."""
+        return f"Retrying bucket creation ({self.number}/{BUCKET_RETRIES})"
+
+
+@dataclass(frozen=True)
+class GiveUp:
+    """Nothing is left to retry, or the retries are used up."""
+
+
+def next_retry(settlement: Settlement, retries_done: int) -> RetryNow | GiveUp:
+    """Decide whether to retry, and which buckets: only those whose failure may heal."""
+    requests = tuple(
+        failure.request for failure in settlement.failures if isinstance(failure, TransientFailure)
+    )
+    if not requests or retries_done >= BUCKET_RETRIES:
+        return GiveUp()
+    return RetryNow(requests, number=retries_done + 1, delay=BUCKET_RETRY_DELAY)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -268,35 +475,27 @@ def settle(attempts: tuple[Attempt, ...]) -> Settlement:
 
 
 @dataclass(frozen=True)
-class NotLeader:
-    """Scaling is not supported: only the leader unit does anything."""
+class WaitingForS3:
+    """Some buckets could not be created, but the S3 endpoint may yet come up."""
+
+    failures: tuple[TransientFailure, ...]
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return "Scaling not supported: only the leader unit is active"
+        return "; ".join(sorted({failure.message for failure in self.failures}))
 
 
 @dataclass(frozen=True)
-class WaitingForPebble:
-    """The workload container is not reachable."""
+class BucketsRejected:
+    """Some buckets cannot be created, whatever the charm does."""
+
+    failures: tuple[PermanentFailure, ...]
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return "Waiting for Pebble"
-
-
-@dataclass(frozen=True)
-class BucketsFailing:
-    """Some buckets could not be created."""
-
-    failures: tuple[str, ...]
-
-    @property
-    def message(self) -> str:
-        """Return the text to show to the admin."""
-        return "; ".join(self.failures)
+        return "; ".join(sorted({failure.message for failure in self.failures}))
 
 
 @dataclass(frozen=True)
@@ -304,15 +503,20 @@ class Healthy:
     """Nothing to report."""
 
 
-UnitState = NotLeader | WaitingForPebble | BucketsFailing | Healthy
+UnitState = NotLeader | WaitingForPebble | WaitingForS3 | BucketsRejected | Healthy
 
 
-def unit_state(*, is_leader: bool, pebble_reachable: bool, failures: tuple[str, ...]) -> UnitState:
+def unit_state(unit: UnitFacts, failures: tuple[BucketFailure, ...]) -> UnitState:
     """Return the state of the unit, given what is known about it in this hook."""
-    if not is_leader:
-        return NotLeader()
-    if not pebble_reachable:
-        return WaitingForPebble()
-    if failures:
-        return BucketsFailing(failures)
+    if isinstance(unit.leadership, NotLeader):
+        return unit.leadership
+    if isinstance(unit.pebble, WaitingForPebble):
+        return unit.pebble
+
+    permanent = tuple(failure for failure in failures if isinstance(failure, PermanentFailure))
+    if permanent:
+        return BucketsRejected(permanent)
+    transient = tuple(failure for failure in failures if isinstance(failure, TransientFailure))
+    if transient:
+        return WaitingForS3(transient)
     return Healthy()

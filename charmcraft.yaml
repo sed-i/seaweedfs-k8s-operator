@@ -87,6 +87,10 @@ config:
         not delete or rename the old one. It does not affect the per-relation buckets, whose
         names are derived from the relation id (`s3-credentials-<relation id>`).
 
+        The name must be a valid S3 bucket name: 3-63 lowercase letters, digits, hyphens or
+        dots, starting and ending with a letter or digit. An invalid name puts the unit in
+        blocked status; the per-relation buckets are not affected.
+
 actions:
   reconcile:
     description: |
