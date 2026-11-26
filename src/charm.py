@@ -37,13 +37,10 @@ class SeaweedfsK8S(ops.CharmBase):
         super().__init__(framework)
         # Fetched once, so that every decision in this hook is made on the same facts.
         self._unit_facts = self._fetch_unit_facts()
-        # What this hook came to; read by collect-status. Until a reconcile has attempted
+        # What this hook came to; read by `_update_unit_status`. Until a reconcile has attempted
         # something, nothing new is known, so the status is left as it was.
         self._outcome: core.HookOutcome = core.NotAssessed()
         observe_events(self, OBSERVED_EVENTS, self.dispatcher)
-        # Not a Juju event: ops emits it by itself after every hook, so it is not dispatched on
-        # the name of the hook.
-        framework.observe(self.on.collect_unit_status, self._on_collect_unit_status)
 
     # Dispatch
 
@@ -77,6 +74,8 @@ class SeaweedfsK8S(ops.CharmBase):
             case _:
                 pass
 
+        self._update_unit_status()
+
     # Event handlers
 
     def _on_reconcile_action(self, event: ops.ActionEvent):
@@ -86,26 +85,6 @@ class SeaweedfsK8S(ops.CharmBase):
         state = self._unit_state()
         if not isinstance(state, core.Healthy | core.NotAssessed):
             event.fail(state.message)
-
-    def _on_collect_unit_status(self, event: ops.CollectStatusEvent):
-        """Compute the unit status from current state."""
-        state = self._unit_state()
-        match state:
-            case (
-                core.ScaledOut()
-                | core.NotLeader()
-                | core.WorkloadFailed()
-                | core.BucketsRejected()
-            ):
-                event.add_status(ops.BlockedStatus(state.message))
-            case core.WaitingForPebble() | core.WaitingForS3():
-                event.add_status(ops.WaitingStatus(state.message))
-            case core.NotAssessed():
-                pass  # keep the previous status
-            case core.Healthy():
-                event.add_status(ops.ActiveStatus())
-            case other:
-                assert_never(other)
 
     # Fetch
 
@@ -241,6 +220,20 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _attempt(self, requests: tuple[core.BucketRequest, ...]) -> tuple[core.Attempt, ...]:
         return tuple(core.Attempt(request, create_bucket(request.name)) for request in requests)
+
+    def _update_unit_status(self):
+        """Show the status of the unit; runs at the end of every hook, whatever the hook."""
+        match core.unit_status(self._unit_state()):
+            case core.ShowBlocked(message):
+                self.unit.status = ops.BlockedStatus(message)
+            case core.ShowWaiting(message):
+                self.unit.status = ops.WaitingStatus(message)
+            case core.ShowActive():
+                self.unit.status = ops.ActiveStatus()
+            case core.KeepStatus():
+                pass
+            case other:
+                assert_never(other)
 
 
 if __name__ == "__main__":  # pragma: nocover

@@ -469,3 +469,29 @@ def test_a_failed_workload_comes_after_the_gate():
     failure = core.WorkloadFailed("boom")
     assert core.unit_state(unit(leader=False), failure) == core.NotLeader()
     assert core.unit_state(unit(pebble=False), failure) == core.WaitingForPebble()
+
+
+# --- Unit status ---------------------------------------------------------------------------
+
+
+def test_an_admin_is_asked_to_act_with_blocked():
+    for state in (
+        core.ScaledOut(),
+        core.NotLeader(),
+        core.WorkloadFailed("boom"),
+        core.BucketsRejected((FORBIDDEN,)),
+    ):
+        assert core.unit_status(state) == core.ShowBlocked(state.message)
+
+
+def test_a_unit_that_may_heal_by_itself_is_waiting():
+    for state in (core.WaitingForPebble(), core.WaitingForS3((REFUSED,))):
+        assert core.unit_status(state) == core.ShowWaiting(state.message)
+
+
+def test_a_healthy_unit_is_active():
+    assert core.unit_status(core.Healthy()) == core.ShowActive()
+
+
+def test_the_status_is_kept_when_nothing_new_is_known():
+    assert core.unit_status(core.NotAssessed()) == core.KeepStatus()

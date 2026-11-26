@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, assert_never
 
 from config import Config
 
@@ -593,3 +593,45 @@ def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
     if transient:
         return WaitingForS3(transient)
     return Healthy()
+
+
+@dataclass(frozen=True)
+class ShowBlocked:
+    """An admin has to act."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class ShowWaiting:
+    """The unit is expected to heal by itself."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class ShowActive:
+    """The unit is healthy."""
+
+
+@dataclass(frozen=True)
+class KeepStatus:
+    """Nothing new is known: leave the status as it was."""
+
+
+UnitStatus = ShowBlocked | ShowWaiting | ShowActive | KeepStatus
+
+
+def unit_status(state: UnitState) -> UnitStatus:
+    """Return the status to show for the state of the unit."""
+    match state:
+        case ScaledOut() | NotLeader() | WorkloadFailed() | BucketsRejected():
+            return ShowBlocked(state.message)
+        case WaitingForPebble() | WaitingForS3():
+            return ShowWaiting(state.message)
+        case NotAssessed():
+            return KeepStatus()
+        case Healthy():
+            return ShowActive()
+        case other:
+            assert_never(other)

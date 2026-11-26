@@ -704,6 +704,17 @@ def test_reconcile_action_fails_with_the_reason(ctx, create_bucket):
         ctx.run(ctx.on.action("reconcile"), state())
 
 
+def test_reconcile_action_shows_the_status_even_when_it_fails(ctx, create_bucket):
+    create_bucket.return_value = REFUSED
+
+    with pytest.raises(testing.ActionFailed) as failed:
+        ctx.run(ctx.on.action("reconcile"), state(unit_status=ops.ActiveStatus()))
+
+    assert failed.value.state.unit_status == ops.WaitingStatus(
+        "S3 endpoint unreachable: refused"
+    )
+
+
 def test_reconcile_action_fails_without_pebble(ctx):
     with pytest.raises(testing.ActionFailed, match="Waiting for Pebble"):
         ctx.run(ctx.on.action("reconcile"), state(can_connect=False))
