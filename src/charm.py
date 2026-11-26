@@ -19,11 +19,15 @@ from time import sleep
 from typing import assert_never
 
 import ops
+from cosl.reconciler import all_events, observe_events
 
 import core
 from utils import create_bucket, wait_for_s3
 
 logger = logging.getLogger(__name__)
+
+# Every event that Juju can send to the charm: all the hook events, and the actions.
+OBSERVED_EVENTS = {*all_events, ops.ActionEvent}
 
 
 class SeaweedfsK8S(ops.CharmBase):
@@ -36,39 +40,44 @@ class SeaweedfsK8S(ops.CharmBase):
         # What this hook came to; read by collect-status. Until a reconcile has attempted
         # something, nothing new is known, so the status is left as it was.
         self._outcome: core.HookOutcome = core.NotAssessed()
-        framework.observe(self.on.reconcile_action, self._on_reconcile_action)
+        observe_events(self, OBSERVED_EVENTS, self.dispatcher)
+        # Not a Juju event: ops emits it by itself after every hook, so it is not dispatched on
+        # the name of the hook.
         framework.observe(self.on.collect_unit_status, self._on_collect_unit_status)
-        # The workload (config file, pebble layer, service) is restored only when it may be gone
-        # or out of date: the container restarted, a new leader, a new charm revision. On every
-        # other hook it is left as it is, so that what an admin does to it by hand while
-        # troubleshooting is not reverted at the next `update-status`.
-        for event in (
-            self.on[core.CONTAINER_NAME].pebble_ready,
-            self.on.leader_elected,
-            self.on.upgrade_charm,
-        ):
-            framework.observe(event, self._on_workload_event)
-        # The buckets and relation data are cheap and idempotent: reconcile them on the events
-        # that may change what they should be, and periodically.
-        for event in (
-            self.on.update_status,
-            self.on.config_changed,
-            self.on[core.CONTAINER_NAME].pebble_check_failed,
-            self.on[core.CONTAINER_NAME].pebble_check_recovered,
-            self.on[core.RELATION_NAME].relation_created,
-            self.on[core.RELATION_NAME].relation_broken,
-        ):
-            framework.observe(event, self._on_bucket_event)
+
+    # Dispatch
+
+    def dispatcher(self, event: ops.EventBase):
+        """Decide what to do for any Juju event, by the name of the hook (or action) being run."""
+        match ops.jujucontext.JujuContext.from_environ():
+            case ops.jujucontext.JujuContext(action_name="reconcile"):
+                assert isinstance(event, ops.ActionEvent)
+                self._on_reconcile_action(event)
+            # The workload (config file, pebble layer, service) is restored only when it may be
+            # gone or out of date: the container restarted, a new leader, a new charm revision.
+            # On every other hook it is left as it is, so that what an admin does to it by hand
+            # while troubleshooting is not reverted at the next `update-status`.
+            case ops.jujucontext.JujuContext(
+                hook_name="leader-elected" | "upgrade-charm" | "seaweedfs-pebble-ready"
+            ):
+                self._reconcile(core.ReconcileAll())
+            # The buckets and relation data are cheap and idempotent: reconcile them on the
+            # events that may change what they should be, and periodically.
+            case ops.jujucontext.JujuContext(
+                hook_name=(
+                    "update-status"
+                    | "config-changed"
+                    | "seaweedfs-pebble-check-failed"
+                    | "seaweedfs-pebble-check-recovered"
+                    | "s3-credentials-relation-created"
+                    | "s3-credentials-relation-broken"
+                )
+            ):
+                self._reconcile(core.ReconcileBuckets())
+            case _:
+                pass
 
     # Event handlers
-
-    def _on_workload_event(self, _: ops.EventBase):
-        """Reconcile the workload, the buckets and the relation data."""
-        self._reconcile(core.ReconcileAll())
-
-    def _on_bucket_event(self, _: ops.EventBase):
-        """Reconcile the buckets and the relation data."""
-        self._reconcile(core.ReconcileBuckets())
 
     def _on_reconcile_action(self, event: ops.ActionEvent):
         """Reconcile everything, regardless of the triggering event."""
