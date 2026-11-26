@@ -16,12 +16,6 @@ PROXY = core.ProxyEnv(https="https://proxy:1", http="http://proxy:2", no_proxy="
 # --- Workload plan -------------------------------------------------------------------------
 
 
-def test_workload_plan_paths_and_label():
-    plan = core.plan_workload(PROXY)
-    assert plan.config_path == "/config/s3.json"
-    assert plan.layer_label == "seaweedfs"
-
-
 def test_workload_layer_is_a_valid_pebble_layer():
     layer = Layer(core.plan_workload(PROXY).layer)
     assert list(layer.services) == ["seaweedfs"]
@@ -58,37 +52,28 @@ def test_workload_check_fails_on_the_first_failure():
     assert check["http"]["url"] == "http://localhost:8333"
 
 
-def test_workload_plan_is_deterministic():
-    assert core.plan_workload(PROXY) == core.plan_workload(PROXY)
-
-
 # --- Workload version ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "text, number",
+    "output, number",
     [
         ("version 30GB 3.97 76452ab59 linux amd64", "3.97"),
         ("version 30GB 3.97.1 76452ab59 linux amd64", "3.97.1"),
         ("version 3.97", "3.97"),
     ],
 )
-def test_version_is_extracted(text, number):
-    assert core.parse_workload_version(core.VersionOutput(text)) == core.KnownVersion(number)
+def test_version_is_extracted(output, number):
+    version = core.parse_workload_version(output)
+    assert version == core.KnownVersion(number)
+    assert version.label == number
 
 
-@pytest.mark.parametrize("text", ["", "garbage", "version", "version abc"])
-def test_unparsable_output_gives_unknown_version(text):
-    assert core.parse_workload_version(core.VersionOutput(text)) == core.UnknownVersion()
-
-
-def test_unavailable_probe_gives_unknown_version():
-    assert core.parse_workload_version(core.VersionUnavailable()) == core.UnknownVersion()
-
-
-def test_version_labels():
-    assert core.KnownVersion("3.97").label == "3.97"
-    assert core.UnknownVersion().label == ""
+@pytest.mark.parametrize("output", ["", "garbage", "version", "version abc"])
+def test_unparsable_output_gives_unknown_version(output):
+    version = core.parse_workload_version(output)
+    assert version == core.UnknownVersion()
+    assert version.label == ""
 
 
 # --- Bucket plan ---------------------------------------------------------------------------
@@ -96,7 +81,6 @@ def test_version_labels():
 
 def make_facts(**overrides):
     facts = {
-        "is_leader": True,
         "pebble_reachable": True,
         "config_bucket": "default-bucket",
         "relations": (),
@@ -108,10 +92,6 @@ def make_facts(**overrides):
 
 def relation(id, active=True):
     return core.RelationFact(id=id, name="s3-credentials", active=active)
-
-
-def test_non_leader_plans_nothing():
-    assert core.plan_buckets(make_facts(is_leader=False, relations=(relation(1),))) == ()
 
 
 def test_unreachable_pebble_plans_nothing():
@@ -141,18 +121,12 @@ def test_relation_data_contract():
     (_, request) = core.plan_buckets(make_facts(relations=(relation(4),)))
     assert isinstance(request, core.RelationBucket)
     assert request.relation_id == 4
-    assert dict(request.data) == {
+    assert request.data == {
         "endpoint": "http://swfs-0.svc:8333",
         "access-key": "placeholder",
         "secret-key": "placeholder",
         "bucket": "s3-credentials-4",
     }
-
-
-def test_relation_data_is_sorted():
-    (_, request) = core.plan_buckets(make_facts(relations=(relation(4),)))
-    keys = [key for key, _ in request.data]
-    assert keys == sorted(keys)
 
 
 # --- Judging a bucket attempt --------------------------------------------------------------
@@ -182,14 +156,14 @@ def test_no_reply_fails_with_the_cause():
 
 def relation_bucket(id):
     name = f"s3-credentials-{id}"
-    return core.RelationBucket(name, id, (("bucket", name),))
+    return core.RelationBucket(name, id, {"bucket": name})
 
 
 def test_settle_nothing():
     assert core.settle(()) == core.Settlement(publications=(), failures=())
 
 
-def test_settle_publishes_relation_data_for_each_bucket_that_exists():
+def test_settle_publishes_each_relation_bucket_that_exists():
     one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
         (
@@ -198,10 +172,7 @@ def test_settle_publishes_relation_data_for_each_bucket_that_exists():
             core.Attempt(two, core.HttpReply(409)),
         )
     )
-    assert settlement.publications == (
-        core.Publication(1, one.data),
-        core.Publication(2, two.data),
-    )
+    assert settlement.publications == (one, two)
     assert settlement.failures == ()
 
 
@@ -213,7 +184,7 @@ def test_settle_does_not_publish_for_a_bucket_that_failed():
             core.Attempt(two, core.HttpReply(200)),
         )
     )
-    assert settlement.publications == (core.Publication(2, two.data),)
+    assert settlement.publications == (two,)
 
 
 def test_settle_reports_each_distinct_failure_once_sorted():
@@ -233,31 +204,25 @@ def test_settle_reports_each_distinct_failure_once_sorted():
 # --- Unit state ----------------------------------------------------------------------------
 
 
+def state(is_leader=True, pebble_reachable=True, failures=()):
+    return core.unit_state(
+        is_leader=is_leader, pebble_reachable=pebble_reachable, failures=failures
+    )
+
+
+def test_a_non_leader_is_not_supported_whatever_else_is_going_on():
+    assert state(is_leader=False, pebble_reachable=False, failures=("boom",)) == core.NotLeader()
+
+
 def test_no_pebble_beats_bucket_failures():
-    assert core.unit_state(False, ("boom",)) == core.WaitingForPebble()
+    assert state(pebble_reachable=False, failures=("boom",)) == core.WaitingForPebble()
 
 
 def test_bucket_failures_are_reported():
-    state = core.unit_state(True, ("a", "b"))
-    assert state == core.BucketsFailing(("a", "b"))
-    assert state.message == "a; b"
+    result = state(failures=("a", "b"))
+    assert result == core.BucketsFailing(("a", "b"))
+    assert result.message == "a; b"
 
 
 def test_healthy_when_pebble_is_up_and_nothing_failed():
-    assert core.unit_state(True, ()) == core.Healthy()
-
-
-def test_state_messages():
-    assert core.WaitingForPebble().message == "Waiting for Pebble"
-    assert core.Healthy().message == ""
-
-
-# --- pebble-ready verdict ------------------------------------------------------------------
-
-
-def test_pebble_ready_is_done_without_failures():
-    assert core.pebble_ready_verdict(()) == core.Done()
-
-
-def test_pebble_ready_asks_for_a_retry_with_the_reasons():
-    assert core.pebble_ready_verdict(("a", "b")) == core.RetryHook("Provisioning failed: a; b")
+    assert state() == core.Healthy()

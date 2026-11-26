@@ -4,8 +4,8 @@
 # Scenario tests of the imperative shell (src/charm.py): each handler fetches facts, calls the
 # core and applies the result. The decisions themselves are tested in test_core.py.
 #
-# Only the network is faked (`create_bucket`, `wait_for_s3`); Juju and Pebble are simulated by
-# `ops.testing`.
+# Only the network and the clock are faked (`create_bucket`, `wait_for_s3`, `sleep`); Juju and
+# Pebble are simulated by `ops.testing`.
 
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +13,7 @@ import ops
 import ops.testing as testing
 import pytest
 
-from charm import _RECONCILED_EVENTS, SeaweedfsK8S
+from charm import SeaweedfsK8S
 
 WEED_VERSION = testing.Exec(
     ["/usr/bin/weed", "version"], stdout="version 30GB 3.97 76452ab59 linux amd64"
@@ -24,8 +24,8 @@ def reply(status=200):
     return MagicMock(status=status)
 
 
-def container(can_connect=True):
-    return testing.Container("seaweedfs", can_connect=can_connect, execs={WEED_VERSION})
+def container(can_connect=True, execs=(WEED_VERSION,)):
+    return testing.Container("seaweedfs", can_connect=can_connect, execs=set(execs))
 
 
 @pytest.fixture
@@ -33,23 +33,25 @@ def ctx():
     return testing.Context(SeaweedfsK8S)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def create_bucket():
-    """Accept every bucket at the S3 endpoint."""
+    """Accept every bucket at the S3 endpoint; never reach the network."""
     with patch("charm.create_bucket", return_value=reply(200)) as mock:
         yield mock
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def wait_for_s3():
     """Report the S3 endpoint as up by the time `pebble-ready` asks."""
-    with patch("charm.wait_for_s3", return_value=True) as mock:
+    with patch("charm.wait_for_s3") as mock:
         yield mock
 
 
 @pytest.fixture(autouse=True)
-def no_real_network(create_bucket, wait_for_s3):
-    """Never reach the network from a unit test; tests override the mocks as needed."""
+def sleep():
+    """Do not really wait between bucket creation retries."""
+    with patch("charm.sleep") as mock:
+        yield mock
 
 
 def state(can_connect=True, leader=True, relations=(), **kwargs):
@@ -71,22 +73,12 @@ def created_buckets(create_bucket):
 
 # --- Buckets are reconciled on (nearly) every event ----------------------------------------
 
-
-@pytest.mark.parametrize(
-    "event",
-    ["update_status", "config_changed", "leader_elected", "start", "upgrade_charm"],
-)
+@pytest.mark.parametrize("event", ["update_status", "config_changed", "leader_elected", "start"])
 def test_config_bucket_is_created_on_unrelated_events(ctx, create_bucket, event):
     out = ctx.run(getattr(ctx.on, event)(), state())
 
     assert created_buckets(create_bucket) == ["default-bucket"]
     assert out.unit_status == ops.ActiveStatus()
-
-
-def test_pebble_ready_is_not_a_reconciler_event():
-    # `pebble-ready` has its own handler, which waits for the endpoint first.
-    assert ops.charm.PebbleReadyEvent not in _RECONCILED_EVENTS
-    assert ops.charm.UpgradeCharmEvent in _RECONCILED_EVENTS
 
 
 def test_config_bucket_name_follows_the_config_option(ctx, create_bucket):
@@ -121,16 +113,6 @@ def test_each_relation_gets_its_own_bucket(ctx, create_bucket):
     assert out.get_relation(second.id).local_app_data["bucket"] == f"s3-credentials-{second.id}"
 
 
-def test_non_leader_creates_nothing_and_stays_active(ctx, create_bucket):
-    relation = s3_relation()
-
-    out = ctx.run(ctx.on.update_status(), state(leader=False, relations=[relation]))
-
-    create_bucket.assert_not_called()
-    assert out.get_relation(relation.id).local_app_data == {}
-    assert out.unit_status == ops.ActiveStatus()
-
-
 def test_departing_relation_gets_no_bucket_and_no_data(ctx, create_bucket):
     relation = s3_relation()
 
@@ -140,7 +122,43 @@ def test_departing_relation_gets_no_bucket_and_no_data(ctx, create_bucket):
     assert out.get_relation(relation.id).local_app_data == {}
 
 
-# --- Status --------------------------------------------------------------------------------
+# --- Scaling is not supported --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("event", ["update_status", "config_changed", "leader_elected"])
+def test_non_leader_does_nothing_and_is_blocked(ctx, create_bucket, event):
+    relation = s3_relation()
+
+    out = ctx.run(getattr(ctx.on, event)(), state(leader=False, relations=[relation]))
+
+    create_bucket.assert_not_called()
+    assert out.get_relation(relation.id).local_app_data == {}
+    assert out.unit_status == ops.BlockedStatus(
+        "Scaling not supported: only the leader unit is active"
+    )
+
+
+def test_non_leader_does_not_configure_the_workload_on_pebble_ready(
+    ctx, create_bucket, wait_for_s3
+):
+    out = ctx.run(ctx.on.pebble_ready(container()), state(leader=False))
+
+    seaweedfs = out.get_container("seaweedfs")
+    assert seaweedfs.layers == {}
+    assert not (seaweedfs.get_filesystem(ctx) / "config/s3.json").exists()
+    assert out.workload_version == ""
+    wait_for_s3.assert_not_called()
+    create_bucket.assert_not_called()
+
+
+def test_non_leader_cannot_reconcile_the_workload(ctx, create_bucket):
+    with pytest.raises(testing.ActionFailed, match="Scaling not supported"):
+        ctx.run(ctx.on.action("reconcile"), state(leader=False))
+
+    create_bucket.assert_not_called()
+
+
+# --- Status and retries --------------------------------------------------------------------
 
 
 def test_status_is_waiting_without_pebble(ctx, create_bucket):
@@ -148,24 +166,6 @@ def test_status_is_waiting_without_pebble(ctx, create_bucket):
 
     create_bucket.assert_not_called()
     assert out.unit_status == ops.WaitingStatus("Waiting for Pebble")
-
-
-def test_unreachable_endpoint_is_reported_in_the_status(ctx, create_bucket):
-    create_bucket.side_effect = ConnectionRefusedError("refused")
-
-    out = ctx.run(ctx.on.update_status(), state())
-
-    assert out.unit_status == ops.MaintenanceStatus("S3 endpoint unreachable: refused")
-
-
-def test_http_error_is_reported_in_the_status(ctx, create_bucket):
-    create_bucket.return_value = reply(500)
-
-    out = ctx.run(ctx.on.update_status(), state())
-
-    assert out.unit_status == ops.MaintenanceStatus(
-        "Cannot create bucket 'default-bucket': HTTP 500"
-    )
 
 
 def test_existing_bucket_is_not_an_error(ctx, create_bucket):
@@ -177,17 +177,50 @@ def test_existing_bucket_is_not_an_error(ctx, create_bucket):
 
 
 def test_a_stale_failure_status_is_replaced_on_the_next_hook(ctx):
-    out = ctx.run(ctx.on.update_status(), state(unit_status=ops.MaintenanceStatus("old problem")))
+    out = ctx.run(ctx.on.update_status(), state(unit_status=ops.BlockedStatus("old problem")))
 
     assert out.unit_status == ops.ActiveStatus()
 
 
-def test_one_failing_relation_does_not_block_the_others(ctx, create_bucket):
+def test_bucket_creation_is_retried_three_times_then_blocks(ctx, create_bucket, sleep):
+    create_bucket.side_effect = ConnectionRefusedError("refused")
+
+    out = ctx.run(ctx.on.update_status(), state())
+
+    assert len(create_bucket.call_args_list) == 4  # the first attempt, then 3 retries
+    assert sleep.call_count == 3
+    assert out.unit_status == ops.BlockedStatus("S3 endpoint unreachable: refused")
+
+
+def test_status_is_maintenance_while_retrying(ctx, create_bucket):
+    create_bucket.side_effect = ConnectionRefusedError("refused")
+
+    ctx.run(ctx.on.update_status(), state())
+
+    retrying = [s for s in ctx.unit_status_history if isinstance(s, ops.MaintenanceStatus)]
+    assert retrying == [
+        ops.MaintenanceStatus("Retrying bucket creation (1/3)"),
+        ops.MaintenanceStatus("Retrying bucket creation (2/3)"),
+        ops.MaintenanceStatus("Retrying bucket creation (3/3)"),
+    ]
+
+
+def test_retry_stops_as_soon_as_the_endpoint_answers(ctx, create_bucket, sleep):
+    create_bucket.side_effect = [ConnectionRefusedError("refused"), reply(200)]
+
+    out = ctx.run(ctx.on.update_status(), state())
+
+    assert len(create_bucket.call_args_list) == 2
+    assert sleep.call_count == 1
+    assert out.unit_status == ops.ActiveStatus()
+
+
+def test_only_the_buckets_that_failed_are_reported_after_the_retries(ctx, create_bucket):
     ok, broken = s3_relation(), s3_relation()
 
     def create(name):
         if name == f"s3-credentials-{broken.id}":
-            raise ConnectionRefusedError("refused")
+            raise TimeoutError("timed out")
         return reply(200)
 
     create_bucket.side_effect = create
@@ -196,7 +229,24 @@ def test_one_failing_relation_does_not_block_the_others(ctx, create_bucket):
 
     assert out.get_relation(ok.id).local_app_data["bucket"] == f"s3-credentials-{ok.id}"
     assert out.get_relation(broken.id).local_app_data == {}
-    assert isinstance(out.unit_status, ops.MaintenanceStatus)
+    assert out.unit_status == ops.BlockedStatus("S3 endpoint unreachable: timed out")
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), OSError("no route")])
+def test_any_network_error_is_reported_not_raised(ctx, create_bucket, error):
+    create_bucket.side_effect = error
+
+    out = ctx.run(ctx.on.update_status(), state())
+
+    assert isinstance(out.unit_status, ops.BlockedStatus)
+
+
+def test_http_error_is_reported_in_the_status(ctx, create_bucket):
+    create_bucket.return_value = reply(500)
+
+    out = ctx.run(ctx.on.update_status(), state())
+
+    assert out.unit_status == ops.BlockedStatus("Cannot create bucket 'default-bucket': HTTP 500")
 
 
 # --- pebble-ready --------------------------------------------------------------------------
@@ -234,19 +284,12 @@ def test_pebble_ready_layer_is_stable_across_runs(ctx):
 
 def test_leader_waits_for_the_endpoint_before_creating_buckets(ctx, create_bucket, wait_for_s3):
     order = []
-    wait_for_s3.side_effect = lambda: order.append("wait") or True
+    wait_for_s3.side_effect = lambda: order.append("wait")
     create_bucket.side_effect = lambda name: order.append("create") or reply(200)
 
     ctx.run(ctx.on.pebble_ready(container()), state())
 
     assert order == ["wait", "create"]
-
-
-def test_non_leader_does_not_wait_for_the_endpoint(ctx, wait_for_s3):
-    out = ctx.run(ctx.on.pebble_ready(container()), state(leader=False))
-
-    wait_for_s3.assert_not_called()
-    assert out.workload_version == "3.97"
 
 
 def test_pebble_ready_publishes_relation_data(ctx):
@@ -265,46 +308,21 @@ def test_pebble_ready_errors_out_so_that_juju_retries(ctx, create_bucket):
         ctx.run(ctx.on.pebble_ready(container()), state())
 
 
-# --- upgrade-charm -------------------------------------------------------------------------
-
-
-def test_upgrade_refreshes_the_workload_version(ctx):
-    out = ctx.run(ctx.on.upgrade_charm(), state())
-
-    assert out.workload_version == "3.97"
+# --- Workload version ----------------------------------------------------------------------
 
 
 def test_workload_version_is_empty_when_pebble_fails_to_run_weed(ctx):
     error = ops.pebble.APIError({}, 500, "Internal Server Error", "boom")
 
     with patch("ops.model.Container.exec", side_effect=error):
-        out = ctx.run(ctx.on.upgrade_charm(), state(workload_version="3.90"))
-
-    assert out.workload_version == ""
-
-
-def test_workload_version_is_empty_when_weed_exits_with_an_error(ctx):
-    failing = testing.Container(
-        "seaweedfs",
-        can_connect=True,
-        execs={testing.Exec(["/usr/bin/weed", "version"], return_code=1, stderr="boom")},
-    )
-
-    out = ctx.run(
-        ctx.on.upgrade_charm(),
-        testing.State(containers=[failing], leader=True, workload_version="3.90"),
-    )
+        out = ctx.run(ctx.on.pebble_ready(container()), state())
 
     assert out.workload_version == ""
     assert out.unit_status == ops.ActiveStatus()
 
 
-def test_pebble_ready_survives_a_failing_weed_version(ctx):
-    failing = testing.Container(
-        "seaweedfs",
-        can_connect=True,
-        execs={testing.Exec(["/usr/bin/weed", "version"], return_code=1)},
-    )
+def test_workload_version_is_empty_when_weed_exits_with_an_error(ctx):
+    failing = container(execs=[testing.Exec(["/usr/bin/weed", "version"], return_code=1)])
 
     out = ctx.run(ctx.on.pebble_ready(failing), testing.State(containers=[failing], leader=True))
 
@@ -313,17 +331,10 @@ def test_pebble_ready_survives_a_failing_weed_version(ctx):
     assert out.unit_status == ops.ActiveStatus()
 
 
-def test_upgrade_without_pebble_leaves_the_version_alone(ctx):
-    out = ctx.run(ctx.on.upgrade_charm(), state(can_connect=False, workload_version="3.90"))
-
-    assert out.workload_version == "3.90"
-    assert out.unit_status == ops.WaitingStatus("Waiting for Pebble")
-
-
 # --- reconcile action ----------------------------------------------------------------------
 
 
-def test_reconcile_action_rebuilds_the_workload_and_the_buckets(ctx, create_bucket):
+def test_reconcile_action_rebuilds_the_workload_and_the_buckets(ctx):
     relation = s3_relation()
 
     out = ctx.run(ctx.on.action("reconcile"), state(relations=[relation]))

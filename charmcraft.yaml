@@ -52,7 +52,7 @@ description: |
   (e.g. mimir, loki, tempo), or the s3-integrator charm. It seems like everyone agrees now that it's the
   s3-integrator where the bucket name should be set (via config option).
 
-  In this charm, the same principle holds, but there is no config option for bucket name, because:
+  In this charm, the same principle holds, but the name of a relation's bucket is not configurable, because:
   1. For testing purposes, we don't care that the bucket name is not fixed.
   2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
      app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
@@ -82,8 +82,10 @@ config:
       type: string
       default: "default-bucket"
       description: |
-        This config option does nothing, because currently the bucket name
-        is prescribed by the relation id.
+        Name of a bucket to create in addition to the per-relation buckets. The leader unit
+        creates it if it does not exist. Changing this option creates the new bucket; it does
+        not delete or rename the old one. It does not affect the per-relation buckets, whose
+        names are derived from the relation id (`s3-credentials-<relation id>`).
 
 actions:
   reconcile:

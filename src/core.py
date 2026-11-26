@@ -8,7 +8,7 @@ applies the results.
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any
 
 from config import Config
 
@@ -36,10 +36,8 @@ class ProxyEnv:
 class WorkloadPlan:
     """What to write to the workload container, before a replan."""
 
-    config_path: str
     config_text: str
-    layer_label: str
-    layer: Dict[str, Any]
+    layer: dict[str, Any]
 
 
 def plan_workload(proxy: ProxyEnv) -> WorkloadPlan:
@@ -47,15 +45,10 @@ def plan_workload(proxy: ProxyEnv) -> WorkloadPlan:
     config_text = Config().build()
     # Changing the config must restart the service: the hash goes into its environment.
     config_hash = hashlib.sha512(config_text.encode()).hexdigest()
-    return WorkloadPlan(
-        config_path=CONFIG_PATH,
-        config_text=config_text,
-        layer_label=CONTAINER_NAME,
-        layer=_layer(config_hash, proxy),
-    )
+    return WorkloadPlan(config_text=config_text, layer=_layer(config_hash, proxy))
 
 
-def _layer(config_hash: str, proxy: ProxyEnv) -> Dict[str, Any]:
+def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
     return {
         "summary": "seaweedfs-k8s layer",
         "description": "seaweedfs-k8s layer",
@@ -104,21 +97,6 @@ def _layer(config_hash: str, proxy: ProxyEnv) -> Dict[str, Any]:
 
 
 @dataclass(frozen=True)
-class VersionOutput:
-    """Output of `weed version`."""
-
-    text: str
-
-
-@dataclass(frozen=True)
-class VersionUnavailable:
-    """`weed version` could not be run."""
-
-
-VersionProbe = Union[VersionOutput, VersionUnavailable]
-
-
-@dataclass(frozen=True)
 class KnownVersion:
     """A workload version number."""
 
@@ -140,20 +118,17 @@ class UnknownVersion:
         return ""
 
 
-WorkloadVersion = Union[KnownVersion, UnknownVersion]
+WorkloadVersion = KnownVersion | UnknownVersion
 
 
-def parse_workload_version(probe: VersionProbe) -> WorkloadVersion:
+def parse_workload_version(output: str) -> WorkloadVersion:
     """Extract the version number from the output of `weed version`."""
-    if isinstance(probe, VersionUnavailable):
-        return UnknownVersion()
-
     # Output looks like this:
     # version 30GB 3.97 76452ab59 linux amd64
-    match = re.search(r"version.*\s(\d+\.\d+\.?\d*)", probe.text)
-    if match is None:
+    found = re.search(r"version.*\s(\d+\.\d+\.?\d*)", output)
+    if found is None:
         return UnknownVersion()
-    return KnownVersion(match.group(1))
+    return KnownVersion(found.group(1))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -174,10 +149,9 @@ class RelationFact:
 class BucketFacts:
     """Everything the bucket decisions depend on."""
 
-    is_leader: bool
     pebble_reachable: bool
     config_bucket: str
-    relations: Tuple[RelationFact, ...]
+    relations: tuple[RelationFact, ...]
     endpoint_host: str
 
 
@@ -194,18 +168,18 @@ class RelationBucket:
 
     name: str
     relation_id: int
-    data: Tuple[Tuple[str, str], ...]  # sorted (key, value) pairs
+    data: dict[str, str]
 
 
-BucketRequest = Union[ConfigBucket, RelationBucket]
+BucketRequest = ConfigBucket | RelationBucket
 
 
-def plan_buckets(facts: BucketFacts) -> Tuple[BucketRequest, ...]:
-    """Return the buckets to create; empty if this unit has nothing to do."""
-    if not (facts.is_leader and facts.pebble_reachable):
+def plan_buckets(facts: BucketFacts) -> tuple[BucketRequest, ...]:
+    """Return the buckets to create; empty while the workload container is unreachable."""
+    if not facts.pebble_reachable:
         return ()
 
-    requests: List[BucketRequest] = [ConfigBucket(facts.config_bucket)]
+    requests: list[BucketRequest] = [ConfigBucket(facts.config_bucket)]
     for relation in facts.relations:
         if not relation.active:
             continue
@@ -216,7 +190,7 @@ def plan_buckets(facts: BucketFacts) -> Tuple[BucketRequest, ...]:
             "secret-key": "placeholder",
             "bucket": name,
         }
-        requests.append(RelationBucket(name, relation.id, tuple(sorted(data.items()))))
+        requests.append(RelationBucket(name, relation.id, data))
     return tuple(requests)
 
 
@@ -234,7 +208,7 @@ class NoReply:
     reason: str
 
 
-BucketResponse = Union[HttpReply, NoReply]
+BucketResponse = HttpReply | NoReply
 
 
 @dataclass(frozen=True)
@@ -257,7 +231,7 @@ class BucketFailed:
     reason: str
 
 
-def judge_bucket(attempt: Attempt) -> Union[BucketReady, BucketFailed]:
+def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailed:
     """Decide whether a bucket creation attempt left the bucket in place."""
     response = attempt.response
     if isinstance(response, NoReply):
@@ -268,37 +242,39 @@ def judge_bucket(attempt: Attempt) -> Union[BucketReady, BucketFailed]:
 
 
 @dataclass(frozen=True)
-class Publication:
-    """Relation data to write, for a relation whose bucket exists."""
-
-    relation_id: int
-    data: Tuple[Tuple[str, str], ...]
-
-
-@dataclass(frozen=True)
 class Settlement:
     """What to publish, and what went wrong, once the buckets were attempted."""
 
-    publications: Tuple[Publication, ...]
-    failures: Tuple[str, ...]  # distinct, sorted
+    publications: tuple[RelationBucket, ...]  # the relation buckets that exist
+    failures: tuple[str, ...]  # distinct, sorted
 
 
-def settle(attempts: Tuple[Attempt, ...]) -> Settlement:
+def settle(attempts: tuple[Attempt, ...]) -> Settlement:
     """Turn bucket creation attempts into relation data to publish and failures to report."""
-    publications: List[Publication] = []
-    failures = set()
+    publications: list[RelationBucket] = []
+    failures: set[str] = set()
     for attempt in attempts:
         verdict = judge_bucket(attempt)
         if isinstance(verdict, BucketFailed):
             failures.add(verdict.reason)
         elif isinstance(attempt.request, RelationBucket):
-            publications.append(Publication(attempt.request.relation_id, attempt.request.data))
+            publications.append(attempt.request)
     return Settlement(tuple(publications), tuple(sorted(failures)))
 
 
 # ---------------------------------------------------------------------------------------------
 # Unit state
 # ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NotLeader:
+    """Scaling is not supported: only the leader unit does anything."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return "Scaling not supported: only the leader unit is active"
 
 
 @dataclass(frozen=True)
@@ -315,7 +291,7 @@ class WaitingForPebble:
 class BucketsFailing:
     """Some buckets could not be created."""
 
-    failures: Tuple[str, ...]
+    failures: tuple[str, ...]
 
     @property
     def message(self) -> str:
@@ -327,38 +303,16 @@ class BucketsFailing:
 class Healthy:
     """Nothing to report."""
 
-    @property
-    def message(self) -> str:
-        """Return the text to show to the admin."""
-        return ""
+
+UnitState = NotLeader | WaitingForPebble | BucketsFailing | Healthy
 
 
-UnitState = Union[WaitingForPebble, BucketsFailing, Healthy]
-
-
-def unit_state(pebble_reachable: bool, failures: Tuple[str, ...]) -> UnitState:
+def unit_state(*, is_leader: bool, pebble_reachable: bool, failures: tuple[str, ...]) -> UnitState:
     """Return the state of the unit, given what is known about it in this hook."""
+    if not is_leader:
+        return NotLeader()
     if not pebble_reachable:
         return WaitingForPebble()
     if failures:
         return BucketsFailing(failures)
     return Healthy()
-
-
-@dataclass(frozen=True)
-class Done:
-    """The hook has nothing more to do."""
-
-
-@dataclass(frozen=True)
-class RetryHook:
-    """The hook should fail, so that Juju retries it."""
-
-    reason: str
-
-
-def pebble_ready_verdict(failures: Tuple[str, ...]) -> Union[Done, RetryHook]:
-    """Decide how `pebble-ready` ends. The workload may just be slow to start, so retry."""
-    if failures:
-        return RetryHook(f"Provisioning failed: {'; '.join(failures)}")
-    return Done()
