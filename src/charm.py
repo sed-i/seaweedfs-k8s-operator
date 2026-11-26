@@ -112,6 +112,10 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _fetch_version_probe(self) -> core.VersionProbe:
         container = self.unit.get_container(core.CONTAINER_NAME)
+        # `ChangeError` (the process could not start or run) and `TimeoutError` (`weed version`
+        # took over 30s) are deliberately not caught. We want those to put the unit in error
+        # state: it is fine for the charm to error out when pebble fails at such a simple
+        # thing. Juju will retry the hook.
         try:
             version_output, _ = container.exec(
                 ["/usr/bin/weed", "version"], timeout=30
