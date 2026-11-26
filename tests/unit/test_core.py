@@ -18,26 +18,41 @@ def layer_of(plan):
     return json.loads(plan.layer_json)
 
 
-# --- Plan of a hook ------------------------------------------------------------------------
+# --- Gate ----------------------------------------------------------------------------------
 
 
-def unit(leader=True, pebble=True):
+def unit(leader=True, pebble=True, planned_units=1):
     return core.UnitFacts(
         leadership=core.Leader() if leader else core.NotLeader(),
         pebble=core.Connected() if pebble else core.WaitingForPebble(),
+        planned_units=planned_units,
     )
 
 
-def test_a_leader_with_pebble_reconciles():
-    assert core.plan_hook(unit()) == core.Reconcile()
+def test_a_lone_leader_with_pebble_is_ready():
+    assert core.gate(unit()) == core.Ready()
 
 
-@pytest.mark.parametrize(
-    "facts",
-    [unit(leader=False), unit(pebble=False), unit(leader=False, pebble=False)],
-)
-def test_a_unit_that_cannot_act_skips(facts):
-    assert core.plan_hook(facts) == core.Skip()
+def test_a_non_leader_is_gated():
+    assert core.gate(unit(leader=False)) == core.NotLeader()
+
+
+def test_a_missing_pebble_is_gated():
+    assert core.gate(unit(pebble=False)) == core.WaitingForPebble()
+
+
+def test_a_non_leader_is_gated_before_missing_pebble():
+    assert core.gate(unit(leader=False, pebble=False)) == core.NotLeader()
+
+
+@pytest.mark.parametrize("leader", [True, False])
+@pytest.mark.parametrize("pebble", [True, False])
+def test_every_unit_of_a_scaled_out_application_is_gated(leader, pebble):
+    assert core.gate(unit(leader, pebble, planned_units=2)) == core.ScaledOut()
+
+
+def test_scaled_out_message_says_what_to_do():
+    assert core.ScaledOut().message == "Scaling not supported: scale to 1 unit"
 
 
 # --- Workload plan -------------------------------------------------------------------------
@@ -222,6 +237,13 @@ def test_other_statuses_are_refusals(status):
     assert core.judge_bucket(attempt) == core.Rejected(request, status)
 
 
+@pytest.mark.parametrize("status", [408, 429])
+def test_asking_to_try_again_later_may_heal(status):
+    request = core.ConfigBucket("b")
+    attempt = core.Attempt(request, core.HttpReply(status))
+    assert core.judge_bucket(attempt) == core.ServerError(request, status)
+
+
 def test_no_reply_is_unreachable_with_the_cause():
     request = core.ConfigBucket("b")
     attempt = core.Attempt(request, core.NoReply("refused"))
@@ -237,7 +259,9 @@ def test_failures_say_what_went_wrong():
 
 # --- Settling a batch of attempts ----------------------------------------------------------
 
-NO_PLAN = core.BucketPlan(requests=(), invalid=())
+
+def plan_of(*requests, invalid=()):
+    return core.BucketPlan(requests=requests, invalid=invalid)
 
 
 def relation_bucket(id):
@@ -251,15 +275,15 @@ def relation_bucket(id):
 
 
 def test_settle_nothing():
-    assert core.settle(NO_PLAN, ()) == core.Settlement(publications=(), failures=())
+    assert core.settle(plan_of(), ()) == core.Settlement(publications=(), failures=())
 
 
 def test_settle_publishes_each_relation_bucket_that_exists():
-    one, two = relation_bucket(1), relation_bucket(2)
+    config, one, two = core.ConfigBucket("b"), relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
-        NO_PLAN,
+        plan_of(config, one, two),
         (
-            core.Attempt(core.ConfigBucket("b"), core.HttpReply(200)),
+            core.Attempt(config, core.HttpReply(200)),
             core.Attempt(one, core.HttpReply(200)),
             core.Attempt(two, core.HttpReply(409)),
         ),
@@ -271,7 +295,7 @@ def test_settle_publishes_each_relation_bucket_that_exists():
 def test_settle_does_not_publish_for_a_bucket_that_failed():
     one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
-        NO_PLAN,
+        plan_of(one, two),
         (
             core.Attempt(one, core.NoReply("refused")),
             core.Attempt(two, core.HttpReply(200)),
@@ -284,7 +308,7 @@ def test_settle_does_not_publish_for_a_bucket_that_failed():
 def test_settle_lets_a_later_attempt_replace_an_earlier_one():
     one, two = relation_bucket(1), relation_bucket(2)
     settlement = core.settle(
-        NO_PLAN,
+        plan_of(one, two),
         (
             core.Attempt(one, core.NoReply("refused")),
             core.Attempt(two, core.HttpReply(200)),
@@ -295,10 +319,31 @@ def test_settle_lets_a_later_attempt_replace_an_earlier_one():
     assert settlement.failures == ()
 
 
-def test_settle_reports_the_names_that_were_never_attempted():
-    plan = core.BucketPlan(requests=(), invalid=(core.InvalidName("a b"),))
+def test_settle_reports_the_names_that_are_invalid():
+    plan = plan_of(invalid=(core.InvalidName("a b"),))
     settlement = core.settle(plan, ())
     assert settlement.failures == (core.InvalidName("a b"),)
+
+
+def test_settle_refuses_a_plan_that_was_not_attempted():
+    # A request that was planned but never attempted is a bug of the caller: it must not pass
+    # for a bucket that exists, nor vanish.
+    with pytest.raises(KeyError):
+        core.settle(plan_of(relation_bucket(1)), ())
+
+
+def test_settle_unreachable_reports_every_request_and_publishes_nothing():
+    one = relation_bucket(1)
+    config = core.ConfigBucket("b")
+    invalid = core.InvalidName("a b")
+    plan = core.BucketPlan(requests=(config, one), invalid=(invalid,))
+    settlement = core.settle_unreachable(plan, "refused")
+    assert settlement.publications == ()
+    assert settlement.failures == (
+        invalid,
+        core.Unreachable(config, "refused"),
+        core.Unreachable(one, "refused"),
+    )
 
 
 # --- Retrying ------------------------------------------------------------------------------
@@ -354,23 +399,23 @@ FORBIDDEN = core.Rejected(core.ConfigBucket("b"), 403)
 
 
 def test_a_non_leader_is_not_supported_whatever_else_is_going_on():
-    state = core.unit_state(unit(leader=False, pebble=False), (REFUSED, FORBIDDEN))
+    state = core.unit_state(unit(leader=False, pebble=False), settlement_of(REFUSED, FORBIDDEN))
     assert state == core.NotLeader()
 
 
 def test_no_pebble_beats_bucket_failures():
-    assert core.unit_state(unit(pebble=False), (REFUSED,)) == core.WaitingForPebble()
+    assert core.unit_state(unit(pebble=False), settlement_of(REFUSED)) == core.WaitingForPebble()
 
 
 def test_an_unreachable_endpoint_is_waited_for():
-    state = core.unit_state(unit(), (REFUSED,))
+    state = core.unit_state(unit(), settlement_of(REFUSED))
     assert state == core.WaitingForS3((REFUSED,))
     assert isinstance(state, core.WaitingForS3)
     assert state.message == "S3 endpoint unreachable: refused"
 
 
 def test_a_refusal_needs_an_admin():
-    state = core.unit_state(unit(), (FORBIDDEN,))
+    state = core.unit_state(unit(), settlement_of(FORBIDDEN))
     assert state == core.BucketsRejected((FORBIDDEN,))
     assert isinstance(state, core.BucketsRejected)
     assert state.message == "Cannot create bucket 'b': HTTP 403"
@@ -378,21 +423,49 @@ def test_a_refusal_needs_an_admin():
 
 def test_an_invalid_name_needs_an_admin():
     invalid = core.InvalidName("a b")
-    assert core.unit_state(unit(), (invalid,)) == core.BucketsRejected((invalid,))
+    assert core.unit_state(unit(), settlement_of(invalid)) == core.BucketsRejected((invalid,))
 
 
 def test_a_refusal_beats_an_unreachable_endpoint():
-    state = core.unit_state(unit(), (REFUSED, FORBIDDEN))
+    state = core.unit_state(unit(), settlement_of(REFUSED, FORBIDDEN))
     assert state == core.BucketsRejected((FORBIDDEN,))
 
 
 def test_the_same_failure_is_reported_once_and_in_order():
     other = core.Unreachable(core.ConfigBucket("c"), "refused")
     server = core.ServerError(core.ConfigBucket("d"), 503)
-    state = core.unit_state(unit(), (server, REFUSED, other))
+    state = core.unit_state(unit(), settlement_of(server, REFUSED, other))
     assert isinstance(state, core.WaitingForS3)
     assert state.message == "Cannot create bucket 'd': HTTP 503; S3 endpoint unreachable: refused"
 
 
 def test_healthy_when_pebble_is_up_and_nothing_failed():
-    assert core.unit_state(unit(), ()) == core.Healthy()
+    assert core.unit_state(unit(), settlement_of()) == core.Healthy()
+
+
+def test_nothing_is_known_about_buckets_that_were_not_attempted():
+    assert core.unit_state(unit(), core.NotAssessed()) == core.NotAssessed()
+
+
+def test_a_non_leader_and_missing_pebble_are_reported_even_when_buckets_were_not_attempted():
+    assert core.unit_state(unit(leader=False), core.NotAssessed()) == core.NotLeader()
+    assert core.unit_state(unit(pebble=False), core.NotAssessed()) == core.WaitingForPebble()
+
+
+def test_a_scaled_out_unit_is_blocked_before_anything_else():
+    state = core.unit_state(unit(planned_units=2, leader=False), settlement_of(FORBIDDEN))
+    assert state == core.ScaledOut()
+
+
+def test_a_failed_workload_is_reported_on_one_line():
+    failure = core.WorkloadFailed("cannot perform the following tasks:\n- Start service")
+    assert core.unit_state(unit(), failure) == failure
+    assert failure.message == (
+        "Workload failed to start: cannot perform the following tasks: - Start service"
+    )
+
+
+def test_a_failed_workload_comes_after_the_gate():
+    failure = core.WorkloadFailed("boom")
+    assert core.unit_state(unit(leader=False), failure) == core.NotLeader()
+    assert core.unit_state(unit(pebble=False), failure) == core.WaitingForPebble()

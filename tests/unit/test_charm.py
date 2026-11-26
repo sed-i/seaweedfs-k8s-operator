@@ -7,6 +7,7 @@
 # Only the network and the clock are faked (`create_bucket`, `wait_for_s3`, `sleep`); Juju and
 # Pebble are simulated by `ops.testing`.
 
+import dataclasses
 from unittest.mock import patch
 
 import ops
@@ -22,6 +23,15 @@ WEED_VERSION = testing.Exec(
 
 OK = core.HttpReply(200)
 REFUSED = core.NoReply("refused")
+
+CHANGE = {
+    "id": "1",
+    "kind": "replan",
+    "summary": "Replan service",
+    "status": "Error",
+    "ready": True,
+    "spawn-time": "2025-01-01T00:00:00Z",
+}
 
 
 def container(can_connect=True, execs=(WEED_VERSION,)):
@@ -58,7 +68,7 @@ def sleep():
 def order(create_bucket, wait_for_s3):
     """Record the order in which the endpoint is waited for and buckets are created."""
     calls = []
-    wait_for_s3.side_effect = lambda: calls.append("wait") or OK
+    wait_for_s3.side_effect = lambda **_: calls.append("wait") or OK
     create_bucket.side_effect = lambda name: calls.append("create") or OK
     return calls
 
@@ -80,11 +90,11 @@ def created_buckets(create_bucket):
     return [call.args[0] for call in create_bucket.call_args_list]
 
 
-# --- Buckets are reconciled on (nearly) every event ----------------------------------------
+# --- Buckets are reconciled on the events that may change them -----------------------------
 
 
 @pytest.mark.parametrize(
-    "event", ["update_status", "config_changed", "leader_elected", "start", "upgrade_charm"]
+    "event", ["update_status", "config_changed", "leader_elected", "upgrade_charm"]
 )
 def test_config_bucket_is_created_on_unrelated_events(ctx, create_bucket, event):
     out = ctx.run(getattr(ctx.on, event)(), state())
@@ -93,11 +103,23 @@ def test_config_bucket_is_created_on_unrelated_events(ctx, create_bucket, event)
     assert out.unit_status == ops.ActiveStatus()
 
 
-def test_buckets_are_left_alone_when_the_pod_stops(ctx, create_bucket, sleep):
-    ctx.run(ctx.on.stop(), state())
+@pytest.mark.parametrize("event", ["install", "start", "stop"])
+def test_buckets_are_left_alone_by_events_that_cannot_change_them(
+    ctx, create_bucket, sleep, event
+):
+    ctx.run(getattr(ctx.on, event)(), state())
 
     create_bucket.assert_not_called()
     sleep.assert_not_called()
+
+
+def test_relation_data_is_published_when_the_relation_is_created(ctx):
+    relation = s3_relation()
+
+    out = ctx.run(ctx.on.relation_created(relation), state(relations=[relation]))
+
+    data = out.get_relation(relation.id).local_app_data
+    assert data["bucket"] == f"s3-credentials-{relation.id}"
 
 
 def test_config_bucket_name_follows_the_config_option(ctx, create_bucket):
@@ -156,39 +178,70 @@ def test_an_invalid_bucket_name_is_reported_not_sent(ctx, create_bucket):
     assert out.unit_status.message.startswith("Invalid bucket name 'my bucket'")
 
 
-# --- The workload is reconciled on (nearly) every event ------------------------------------
+# --- The workload is restored only when it may be gone -------------------------------------
 
 
-@pytest.mark.parametrize(
-    "event", ["update_status", "config_changed", "leader_elected", "upgrade_charm"]
-)
-def test_workload_is_configured_by_unrelated_events(ctx, event):
+@pytest.mark.parametrize("event", ["leader_elected", "upgrade_charm"])
+def test_workload_is_configured_by_workload_events(ctx, wait_for_s3, event):
     out = ctx.run(getattr(ctx.on, event)(), state())
 
     seaweedfs = out.get_container("seaweedfs")
     assert (seaweedfs.get_filesystem(ctx) / "config/s3.json").exists()
     assert "seaweedfs" in seaweedfs.layers
     assert out.workload_version == "3.97"
+    wait_for_s3.assert_called_once_with()
 
 
-def test_a_changed_proxy_reaches_the_workload_on_update_status(ctx, monkeypatch):
-    first = ctx.run(ctx.on.update_status(), state())
+@pytest.mark.parametrize("event", ["update_status", "config_changed"])
+def test_the_workload_is_left_alone_by_bucket_events(ctx, create_bucket, wait_for_s3, event):
+    out = ctx.run(getattr(ctx.on, event)(), state())
+
+    seaweedfs = out.get_container("seaweedfs")
+    assert seaweedfs.layers == {}
+    assert not (seaweedfs.get_filesystem(ctx) / "config/s3.json").exists()
+    assert out.workload_version == ""
+    assert created_buckets(create_bucket) == ["default-bucket"]
+    wait_for_s3.assert_called_once_with(timeout=0)  # a probe, not a 30 s wait
+
+
+def test_what_an_admin_did_to_the_workload_survives_update_status(ctx):
+    started = ctx.run(ctx.on.pebble_ready(container()), state())
+    seaweedfs = started.get_container("seaweedfs")
+    stopped = dataclasses.replace(
+        seaweedfs, service_statuses={"seaweedfs": ops.pebble.ServiceStatus.INACTIVE}
+    )
+
+    out = ctx.run(ctx.on.update_status(), dataclasses.replace(started, containers=[stopped]))
+
+    status = out.get_container("seaweedfs").service_statuses["seaweedfs"]
+    assert status == ops.pebble.ServiceStatus.INACTIVE
+
+
+def test_the_reconcile_action_restores_what_an_admin_did_to_the_workload(ctx):
+    started = ctx.run(ctx.on.pebble_ready(container()), state())
+    seaweedfs = started.get_container("seaweedfs")
+    stopped = dataclasses.replace(
+        seaweedfs, service_statuses={"seaweedfs": ops.pebble.ServiceStatus.INACTIVE}
+    )
+
+    out = ctx.run(ctx.on.action("reconcile"), dataclasses.replace(started, containers=[stopped]))
+
+    status = out.get_container("seaweedfs").service_statuses["seaweedfs"]
+    assert status == ops.pebble.ServiceStatus.ACTIVE
+
+
+def test_a_changed_proxy_reaches_the_workload_with_the_reconcile_action(ctx, monkeypatch):
+    first = ctx.run(ctx.on.pebble_ready(container()), state())
     monkeypatch.setenv("JUJU_CHARM_HTTPS_PROXY", "https://proxy:1")
 
-    second = ctx.run(ctx.on.update_status(), first)
+    second = ctx.run(ctx.on.action("reconcile"), first)
 
     env = second.get_container("seaweedfs").layers["seaweedfs"].services["seaweedfs"].environment
     assert env["https_proxy"] == "https://proxy:1"
 
 
-def test_an_unchanged_plan_leaves_the_layer_alone_on_update_status(ctx):
-    first = ctx.run(ctx.on.update_status(), state())
-    second = ctx.run(ctx.on.update_status(), first)
-
-    assert first.get_container("seaweedfs").layers == second.get_container("seaweedfs").layers
-
-
-def test_a_recovered_s3_check_creates_the_buckets(ctx, create_bucket):
+@pytest.mark.parametrize("event", ["pebble_check_failed", "pebble_check_recovered"])
+def test_a_pebble_check_change_creates_the_buckets(ctx, create_bucket, event):
     check = testing.CheckInfo("s3-online", level=ops.pebble.CheckLevel.READY)
     layer = ops.pebble.Layer(
         {
@@ -212,7 +265,7 @@ def test_a_recovered_s3_check_creates_the_buckets(ctx, create_bucket):
     )
 
     ctx.run(
-        ctx.on.pebble_check_recovered(seaweedfs, info=check),
+        getattr(ctx.on, event)(seaweedfs, info=check),
         testing.State(containers=[seaweedfs], leader=True),
     )
 
@@ -255,6 +308,28 @@ def test_non_leader_cannot_reconcile_the_workload(ctx, create_bucket):
     create_bucket.assert_not_called()
 
 
+@pytest.mark.parametrize("leader", [True, False])
+def test_a_scaled_out_application_is_blocked_on_every_unit(ctx, create_bucket, leader):
+    relation = s3_relation()
+
+    out = ctx.run(
+        ctx.on.update_status(),
+        state(leader=leader, relations=[relation], planned_units=2),
+    )
+
+    create_bucket.assert_not_called()
+    assert out.get_container("seaweedfs").layers == {}
+    assert out.get_relation(relation.id).local_app_data == {}
+    assert out.unit_status == ops.BlockedStatus("Scaling not supported: scale to 1 unit")
+
+
+def test_a_scaled_out_leader_cannot_reconcile_the_workload(ctx, create_bucket):
+    with pytest.raises(testing.ActionFailed, match="scale to 1 unit"):
+        ctx.run(ctx.on.action("reconcile"), state(planned_units=2))
+
+    create_bucket.assert_not_called()
+
+
 # --- Status and retries --------------------------------------------------------------------
 
 
@@ -279,9 +354,44 @@ def test_a_stale_failure_status_is_replaced_on_the_next_hook(ctx):
     assert out.unit_status == ops.ActiveStatus()
 
 
-def test_unreachable_endpoint_is_retried_three_times_then_waited_for(
-    ctx, create_bucket, sleep
-):
+@pytest.mark.parametrize(
+    "status",
+    [
+        ops.WaitingStatus("S3 endpoint unreachable: refused"),
+        ops.BlockedStatus("Cannot create bucket 'b': HTTP 403"),
+        ops.ActiveStatus(),
+    ],
+)
+def test_a_hook_that_does_not_reconcile_keeps_the_previous_status(ctx, create_bucket, status):
+    out = ctx.run(ctx.on.stop(), state(unit_status=status))
+
+    create_bucket.assert_not_called()
+    assert out.unit_status == status
+
+
+# --- Failures are logged -------------------------------------------------------------------
+
+
+def test_bucket_failures_are_logged_once_per_hook(ctx, create_bucket):
+    create_bucket.return_value = REFUSED
+
+    ctx.run(ctx.on.update_status(), state(relations=[s3_relation(), s3_relation()]))
+
+    warnings = [
+        line.message
+        for line in ctx.juju_log
+        if line.level == "WARNING" and "Bucket failures" in line.message
+    ]
+    assert warnings == ["Bucket failures: S3 endpoint unreachable: refused"]
+
+
+def test_nothing_is_logged_when_the_buckets_are_fine(ctx):
+    ctx.run(ctx.on.update_status(), state())
+
+    assert not [line for line in ctx.juju_log if line.level == "WARNING"]
+
+
+def test_unreachable_endpoint_is_retried_three_times_then_waited_for(ctx, create_bucket, sleep):
     create_bucket.return_value = REFUSED
 
     out = ctx.run(ctx.on.update_status(), state())
@@ -408,8 +518,8 @@ def test_buckets_are_created_after_the_workload_serves_on_pebble_ready(ctx, orde
     assert order == ["wait", "create"]
 
 
-def test_buckets_are_created_after_the_workload_serves_on_unrelated_events(ctx, order):
-    ctx.run(ctx.on.update_status(), state())
+def test_buckets_are_created_after_the_workload_serves_on_workload_events(ctx, order):
+    ctx.run(ctx.on.leader_elected(), state())
 
     assert order == ["wait", "create"]
 
@@ -433,6 +543,48 @@ def test_pebble_ready_waits_instead_of_erroring_when_the_endpoint_is_unreachable
     assert out.unit_status == ops.WaitingStatus("S3 endpoint unreachable: refused")
 
 
+def test_buckets_are_not_attempted_when_the_endpoint_never_came_up(
+    ctx, create_bucket, wait_for_s3, sleep
+):
+    wait_for_s3.return_value = REFUSED
+
+    out = ctx.run(ctx.on.update_status(), state(relations=[s3_relation(), s3_relation()]))
+
+    create_bucket.assert_not_called()
+    sleep.assert_not_called()
+    assert out.unit_status == ops.WaitingStatus("S3 endpoint unreachable: refused")
+
+
+def test_no_relation_data_is_published_when_the_endpoint_never_came_up(ctx, wait_for_s3):
+    wait_for_s3.return_value = REFUSED
+    relation = s3_relation()
+
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation]))
+
+    assert "bucket" not in out.get_relation(relation.id).local_app_data
+
+
+def test_reconcile_action_fails_without_trying_when_the_endpoint_never_came_up(
+    ctx, create_bucket, wait_for_s3
+):
+    wait_for_s3.return_value = REFUSED
+
+    with pytest.raises(testing.ActionFailed, match="S3 endpoint unreachable: refused"):
+        ctx.run(ctx.on.action("reconcile"), state())
+
+    create_bucket.assert_not_called()
+
+
+def test_an_invalid_bucket_name_is_still_reported_when_the_endpoint_never_came_up(
+    ctx, wait_for_s3
+):
+    wait_for_s3.return_value = REFUSED
+
+    out = ctx.run(ctx.on.update_status(), state(config={"bucket": "not valid!"}))
+
+    assert isinstance(out.unit_status, ops.BlockedStatus)
+
+
 # --- Workload version ----------------------------------------------------------------------
 
 
@@ -453,6 +605,73 @@ def test_workload_version_is_empty_when_weed_exits_with_an_error(ctx):
 
     assert out.workload_version == ""
     assert "seaweedfs" in out.get_container("seaweedfs").layers
+    assert out.unit_status == ops.ActiveStatus()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ops.pebble.ChangeError("boom", ops.pebble.Change.from_dict(CHANGE)),
+        ops.pebble.TimeoutError("took too long"),
+        ops.pebble.ConnectionError("pebble went away"),
+    ],
+)
+def test_workload_version_failures_do_not_stop_the_reconcile(ctx, create_bucket, error):
+    with patch("ops.model.Container.exec", side_effect=error):
+        out = ctx.run(ctx.on.pebble_ready(container()), state())
+
+    assert out.workload_version == ""
+    assert "seaweedfs" in out.get_container("seaweedfs").layers
+    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert out.unit_status == ops.ActiveStatus()
+
+
+# --- The workload fails to start -----------------------------------------------------------
+
+
+def failing_replan():
+    error = ops.pebble.ChangeError(
+        'cannot perform the following tasks:\n- Start service "seaweedfs" (exited quickly)',
+        ops.pebble.Change.from_dict(CHANGE),
+    )
+    return patch("ops.model.Container.replan", side_effect=error)
+
+
+def test_a_workload_that_fails_to_start_is_blocked_with_the_reason(
+    ctx, create_bucket, wait_for_s3
+):
+    with failing_replan():
+        out = ctx.run(ctx.on.pebble_ready(container()), state(relations=[s3_relation()]))
+
+    assert out.unit_status == ops.BlockedStatus(
+        'Workload failed to start: cannot perform the following tasks: - Start service "seaweedfs"'
+        " (exited quickly)"
+    )
+    create_bucket.assert_not_called()
+    wait_for_s3.assert_not_called()
+
+
+def test_a_workload_that_fails_to_start_has_no_version(ctx):
+    with failing_replan():
+        out = ctx.run(ctx.on.pebble_ready(container()), state())
+
+    assert out.workload_version == ""
+
+
+def test_the_reconcile_action_fails_when_the_workload_fails_to_start(ctx, create_bucket):
+    with failing_replan():
+        with pytest.raises(testing.ActionFailed, match="Workload failed to start"):
+            ctx.run(ctx.on.action("reconcile"), state())
+
+    create_bucket.assert_not_called()
+
+
+def test_a_workload_that_starts_again_is_active(ctx):
+    with failing_replan():
+        blocked = ctx.run(ctx.on.pebble_ready(container()), state())
+
+    out = ctx.run(ctx.on.pebble_ready(blocked.get_container("seaweedfs")), blocked)
+
     assert out.unit_status == ops.ActiveStatus()
 
 

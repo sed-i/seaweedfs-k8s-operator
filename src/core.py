@@ -24,7 +24,7 @@ BUCKET_RETRIES = 3
 BUCKET_RETRY_DELAY = 1.0  # seconds
 
 # ---------------------------------------------------------------------------------------------
-# Unit facts and the plan of a hook
+# Unit facts and the gate
 # ---------------------------------------------------------------------------------------------
 
 
@@ -44,6 +44,16 @@ class NotLeader:
 
 
 Leadership = Leader | NotLeader
+
+
+@dataclass(frozen=True)
+class ScaledOut:
+    """Scaling is not supported: each unit has its own store, so more than one would diverge."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return "Scaling not supported: scale to 1 unit"
 
 
 @dataclass(frozen=True)
@@ -70,23 +80,40 @@ class UnitFacts:
 
     leadership: Leadership
     pebble: PebbleConnection
+    planned_units: int  # how many units the application is scaled to
 
 
 @dataclass(frozen=True)
-class Reconcile:
-    """Configure and start the workload, wait until it serves, then create the buckets."""
+class Ready:
+    """The unit can act: it is the only unit, it is the leader, and its container is reachable."""
+
+
+def gate(unit: UnitFacts) -> ScaledOut | NotLeader | WaitingForPebble | Ready:
+    """Return whether the unit can act in this hook, whatever the event, and if not, why not."""
+    if unit.planned_units > 1:
+        return ScaledOut()
+    if isinstance(unit.leadership, NotLeader):
+        return unit.leadership
+    if isinstance(unit.pebble, WaitingForPebble):
+        return unit.pebble
+    return Ready()
 
 
 @dataclass(frozen=True)
-class Skip:
-    """Do nothing: this unit cannot act now."""
+class ReconcileAll:
+    """Configure and start the workload, wait until it serves, then reconcile the buckets.
+
+    For the hooks after which the workload may be missing or out of date. It overrides what an
+    admin did to the workload by hand (stopping a service, editing the config file).
+    """
 
 
-def plan_hook(unit: UnitFacts) -> Skip | Reconcile:
-    """Return what to do in this hook, whatever the event: reconcile, if the unit can."""
-    if isinstance(unit.leadership, NotLeader) or isinstance(unit.pebble, WaitingForPebble):
-        return Skip()
-    return Reconcile()
+@dataclass(frozen=True)
+class ReconcileBuckets:
+    """Probe the S3 endpoint once, then reconcile the buckets; leave the workload alone."""
+
+
+Scope = ReconcileAll | ReconcileBuckets
 
 
 # ---------------------------------------------------------------------------------------------
@@ -367,7 +394,7 @@ class Unreachable:
 
 @dataclass(frozen=True)
 class ServerError:
-    """The S3 endpoint answered with a server error. It may well be starting."""
+    """The S3 endpoint answered with a server error, or asked to be tried again later."""
 
     request: BucketRequest
     status: int
@@ -399,6 +426,9 @@ TransientFailure = Unreachable | ServerError  # trying again may help
 PermanentFailure = InvalidName | Rejected  # an admin has to act
 BucketFailure = TransientFailure | PermanentFailure
 
+# Client errors that say "try again later", not "no": the request itself is fine.
+_RETRYABLE_CLIENT_ERRORS = frozenset({408, 429})
+
 
 def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailure:
     """Decide whether a bucket creation attempt left the bucket in place."""
@@ -407,7 +437,7 @@ def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailure:
         return Unreachable(request, response.reason)
     if 200 <= response.status < 300 or response.status == 409:  # 409: already exists
         return BucketReady()
-    if response.status >= 500:
+    if response.status >= 500 or response.status in _RETRYABLE_CLIENT_ERRORS:
         return ServerError(request, response.status)
     return Rejected(request, response.status)
 
@@ -423,7 +453,8 @@ class Settlement:
 def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
     """Turn bucket creation attempts into relation data to publish and failures to report.
 
-    A later attempt at a request replaces the earlier ones.
+    A later attempt at a request replaces the earlier ones. Every planned request must have been
+    attempted: a missing one is a bug of the caller, and raises `KeyError`.
     """
     latest: dict[BucketRequest, S3Response] = {}
     for attempt in attempts:
@@ -431,13 +462,21 @@ def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
 
     publications: list[RelationBucket] = []
     failures: list[BucketFailure] = list(plan.invalid)
-    for request, response in latest.items():
-        verdict = judge_bucket(Attempt(request, response))
+    for request in plan.requests:
+        verdict = judge_bucket(Attempt(request, latest[request]))
         if not isinstance(verdict, BucketReady):
             failures.append(verdict)
         elif isinstance(request, RelationBucket):
             publications.append(request)
     return Settlement(tuple(publications), tuple(failures))
+
+
+def settle_unreachable(plan: BucketPlan, reason: str) -> Settlement:
+    """Settle without attempting: the S3 endpoint did not answer, so every request would fail."""
+    return Settlement(
+        publications=(),
+        failures=(*plan.invalid, *(Unreachable(request, reason) for request in plan.requests)),
+    )
 
 
 @dataclass(frozen=True)
@@ -474,6 +513,11 @@ def next_retry(settlement: Settlement, retries_done: int) -> RetryNow | GiveUp:
 # ---------------------------------------------------------------------------------------------
 
 
+def summarize(failures: tuple[BucketFailure, ...]) -> str:
+    """Return the text to show to the admin: each distinct message once, sorted."""
+    return "; ".join(sorted({failure.message for failure in failures}))
+
+
 @dataclass(frozen=True)
 class WaitingForS3:
     """Some buckets could not be created, but the S3 endpoint may yet come up."""
@@ -483,7 +527,7 @@ class WaitingForS3:
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return "; ".join(sorted({failure.message for failure in self.failures}))
+        return summarize(self.failures)
 
 
 @dataclass(frozen=True)
@@ -495,7 +539,7 @@ class BucketsRejected:
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return "; ".join(sorted({failure.message for failure in self.failures}))
+        return summarize(self.failures)
 
 
 @dataclass(frozen=True)
@@ -503,20 +547,49 @@ class Healthy:
     """Nothing to report."""
 
 
-UnitState = NotLeader | WaitingForPebble | WaitingForS3 | BucketsRejected | Healthy
+@dataclass(frozen=True)
+class WorkloadFailed:
+    """The workload did not start, so the buckets were not attempted."""
+
+    reason: str
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin, on one line."""
+        return f"Workload failed to start: {' '.join(self.reason.split())}"
 
 
-def unit_state(unit: UnitFacts, failures: tuple[BucketFailure, ...]) -> UnitState:
+@dataclass(frozen=True)
+class NotAssessed:
+    """This hook did not attempt the buckets, so nothing new is known about them."""
+
+
+HookOutcome = Settlement | WorkloadFailed | NotAssessed
+
+UnitState = (
+    ScaledOut
+    | NotLeader
+    | WaitingForPebble
+    | WorkloadFailed
+    | NotAssessed
+    | WaitingForS3
+    | BucketsRejected
+    | Healthy
+)
+
+
+def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
     """Return the state of the unit, given what is known about it in this hook."""
-    if isinstance(unit.leadership, NotLeader):
-        return unit.leadership
-    if isinstance(unit.pebble, WaitingForPebble):
-        return unit.pebble
+    gated = gate(unit)
+    if not isinstance(gated, Ready):
+        return gated
+    if isinstance(outcome, WorkloadFailed | NotAssessed):
+        return outcome
 
-    permanent = tuple(failure for failure in failures if isinstance(failure, PermanentFailure))
+    permanent = tuple(f for f in outcome.failures if isinstance(f, PermanentFailure))
     if permanent:
         return BucketsRejected(permanent)
-    transient = tuple(failure for failure in failures if isinstance(failure, TransientFailure))
+    transient = tuple(f for f in outcome.failures if isinstance(f, TransientFailure))
     if transient:
         return WaitingForS3(transient)
     return Healthy()
