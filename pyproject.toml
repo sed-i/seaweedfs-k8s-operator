@@ -17,7 +17,9 @@ dev = [
   "pytest-operator",
   "coverage[toml]",
   "ops[testing]",
-  "pyright",
+  "ty",
+  # Flapping detection (not on PyPI; the lock file pins it)
+  "flaplint @ git+https://github.com/michaeldmitry/flaplint@v1.1.2",
 ]
 
 [tool.coverage.run]
@@ -58,5 +60,5 @@ max-complexity = 10
 [tool.codespell]
 skip = "build,lib,venv,icon.svg,.tox,.git,.mypy_cache,.ruff_cache,.coverage"
 
-[tool.pyright]
-include = ["src/**.py"]
+[tool.ty.src]
+include = ["src"]
