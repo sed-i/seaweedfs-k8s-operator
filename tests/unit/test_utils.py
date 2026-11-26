@@ -135,6 +135,22 @@ def test_create_bucket_reports_an_endpoint_that_speaks_no_http():
     assert isinstance(response, core.NoReply)
 
 
+# --- probe_s3 ------------------------------------------------------------------------------
+
+
+def test_probe_asks_the_endpoint_once():
+    port = free_port()
+    with s3_server(port, status=500) as requests:
+        assert utils.probe_s3(port=port) == core.HttpReply(500)
+    assert requests == [("GET", "/")]
+
+
+def test_probe_reports_a_refused_connection():
+    response = utils.probe_s3(port=free_port())
+
+    assert isinstance(response, core.NoReply)
+
+
 # --- wait_for_s3 ---------------------------------------------------------------------------
 
 

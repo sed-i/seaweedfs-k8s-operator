@@ -56,6 +56,12 @@ def wait_for_s3():
     with patch("charm.wait_for_s3", return_value=OK) as mock:
         yield mock
 
+@pytest.fixture(autouse=True)
+def probe_s3():
+    """Report the S3 endpoint as up; never touch the network."""
+    with patch("charm.probe_s3", return_value=OK) as mock:
+        yield mock
+
 
 @pytest.fixture(autouse=True)
 def sleep():
@@ -65,10 +71,11 @@ def sleep():
 
 
 @pytest.fixture
-def order(create_bucket, wait_for_s3):
+def order(create_bucket, wait_for_s3, probe_s3):
     """Record the order in which the endpoint is waited for and buckets are created."""
     calls = []
     wait_for_s3.side_effect = lambda **_: calls.append("wait") or OK
+    probe_s3.side_effect = lambda **_: calls.append("wait") or OK
     create_bucket.side_effect = lambda name: calls.append("create") or OK
     return calls
 
@@ -193,7 +200,9 @@ def test_workload_is_configured_by_workload_events(ctx, wait_for_s3, event):
 
 
 @pytest.mark.parametrize("event", ["update_status", "config_changed"])
-def test_the_workload_is_left_alone_by_bucket_events(ctx, create_bucket, wait_for_s3, event):
+def test_the_workload_is_left_alone_by_bucket_events(
+    ctx, create_bucket, wait_for_s3, probe_s3, event
+):
     out = ctx.run(getattr(ctx.on, event)(), state())
 
     seaweedfs = out.get_container("seaweedfs")
@@ -201,7 +210,8 @@ def test_the_workload_is_left_alone_by_bucket_events(ctx, create_bucket, wait_fo
     assert not (seaweedfs.get_filesystem(ctx) / "config/s3.json").exists()
     assert out.workload_version == ""
     assert created_buckets(create_bucket) == ["default-bucket"]
-    wait_for_s3.assert_called_once_with(timeout=0)  # a probe, not a 30 s wait
+    probe_s3.assert_called_once_with()  # one look, not a 30 s wait
+    wait_for_s3.assert_not_called()
 
 
 def test_what_an_admin_did_to_the_workload_survives_update_status(ctx):
@@ -283,9 +293,7 @@ def test_non_leader_does_nothing_and_is_blocked(ctx, create_bucket, event):
 
     create_bucket.assert_not_called()
     assert out.get_relation(relation.id).local_app_data == {}
-    assert out.unit_status == ops.BlockedStatus(
-        "Scaling not supported: only the leader unit is active"
-    )
+    assert out.unit_status == ops.BlockedStatus("Idle: only the leader unit is active")
 
 
 def test_non_leader_does_not_configure_the_workload_on_pebble_ready(
@@ -302,7 +310,7 @@ def test_non_leader_does_not_configure_the_workload_on_pebble_ready(
 
 
 def test_non_leader_cannot_reconcile_the_workload(ctx, create_bucket):
-    with pytest.raises(testing.ActionFailed, match="Scaling not supported"):
+    with pytest.raises(testing.ActionFailed, match="Idle: only the leader unit is active"):
         ctx.run(ctx.on.action("reconcile"), state(leader=False))
 
     create_bucket.assert_not_called()
@@ -544,9 +552,9 @@ def test_pebble_ready_waits_instead_of_erroring_when_the_endpoint_is_unreachable
 
 
 def test_buckets_are_not_attempted_when_the_endpoint_never_came_up(
-    ctx, create_bucket, wait_for_s3, sleep
+    ctx, create_bucket, probe_s3, sleep
 ):
-    wait_for_s3.return_value = REFUSED
+    probe_s3.return_value = REFUSED
 
     out = ctx.run(ctx.on.update_status(), state(relations=[s3_relation(), s3_relation()]))
 
@@ -555,8 +563,8 @@ def test_buckets_are_not_attempted_when_the_endpoint_never_came_up(
     assert out.unit_status == ops.WaitingStatus("S3 endpoint unreachable: refused")
 
 
-def test_no_relation_data_is_published_when_the_endpoint_never_came_up(ctx, wait_for_s3):
-    wait_for_s3.return_value = REFUSED
+def test_no_relation_data_is_published_when_the_endpoint_never_came_up(ctx, probe_s3):
+    probe_s3.return_value = REFUSED
     relation = s3_relation()
 
     out = ctx.run(ctx.on.update_status(), state(relations=[relation]))
@@ -576,9 +584,9 @@ def test_reconcile_action_fails_without_trying_when_the_endpoint_never_came_up(
 
 
 def test_an_invalid_bucket_name_is_still_reported_when_the_endpoint_never_came_up(
-    ctx, wait_for_s3
+    ctx, probe_s3
 ):
-    wait_for_s3.return_value = REFUSED
+    probe_s3.return_value = REFUSED
 
     out = ctx.run(ctx.on.update_status(), state(config={"bucket": "not valid!"}))
 
@@ -689,6 +697,16 @@ def test_reconcile_action_rebuilds_the_workload_and_the_buckets(ctx):
     assert out.workload_version == "3.97"
     assert out.get_relation(relation.id).local_app_data["bucket"]
     assert out.unit_status == ops.ActiveStatus()
+
+
+def test_the_reconcile_action_reports_the_buckets_it_left_in_place(ctx):
+    relation = s3_relation()
+
+    ctx.run(ctx.on.action("reconcile"), state(relations=[relation]))
+
+    assert ctx.action_results == {
+        "buckets": f"default-bucket, s3-credentials-{relation.id}"
+    }
 
 
 def test_reconcile_action_waits_for_the_restarted_workload(ctx, order):

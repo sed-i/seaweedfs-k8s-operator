@@ -128,15 +128,17 @@ def test_unparsable_output_gives_unknown_version(output):
 
 
 def make_facts(**overrides):
-    facts = {"config_bucket": "default-bucket", "relations": ()}
+    facts = {
+        "config_bucket": "default-bucket",
+        "endpoint_host": "swfs-0.svc",
+        "relations": (),
+    }
     facts.update(overrides)
     return core.BucketFacts(**facts)
 
 
 def relation(id, active=True):
-    return core.RelationFact(
-        id=id, name="s3-credentials", active=active, endpoint_host="swfs-0.svc"
-    )
+    return core.RelationFact(id=id, name="s3-credentials", active=active)
 
 
 def names(plan):

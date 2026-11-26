@@ -40,7 +40,7 @@ class NotLeader:
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return "Scaling not supported: only the leader unit is active"
+        return "Idle: only the leader unit is active"
 
 
 Leadership = Leader | NotLeader
@@ -242,7 +242,6 @@ class RelationFact:
     id: int
     name: str
     active: bool  # False while the relation is being broken: still listed, but going away
-    endpoint_host: str  # the host at which the related app reaches the S3 endpoint
 
 
 @dataclass(frozen=True)
@@ -250,6 +249,7 @@ class BucketFacts:
     """Everything the bucket decisions depend on."""
 
     config_bucket: str
+    endpoint_host: str  # the host at which the related apps reach the S3 endpoint
     relations: tuple[RelationFact, ...]
 
 
@@ -293,10 +293,9 @@ class RelationBucket:
 
 
 BucketRequest = ConfigBucket | RelationBucket
-
 _BUCKET_NAME_RULE = (
-    "use 3-63 lowercase letters, digits, hyphens or dots, starting and ending with a letter "
-    "or digit"
+    "use 3-63 lowercase letters, digits, hyphens or dots, with no two dots in a row, "
+    "starting and ending with a letter or digit"
 )
 _BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 
@@ -335,7 +334,7 @@ def plan_buckets(facts: BucketFacts) -> BucketPlan:
         if not relation.active:
             continue
         credentials = S3Credentials(
-            endpoint=f"http://{relation.endpoint_host}:{S3_PORT}",
+            endpoint=f"http://{facts.endpoint_host}:{S3_PORT}",
             access_key="placeholder",
             secret_key="placeholder",
             bucket=f"{relation.name}-{relation.id}",
@@ -559,13 +558,16 @@ class WorkloadFailed:
         return f"Workload failed to start: {' '.join(self.reason.split())}"
 
 
+# `WorkloadFailed` and `NotAssessed` do double duty: they are what the hook produced (the
+# outcome) and, unchanged, also what they say about the unit (its state); only a `Settlement`
+# has to be interpreted into a state.
 @dataclass(frozen=True)
 class NotAssessed:
     """This hook did not attempt the buckets, so nothing new is known about them."""
 
 
-HookOutcome = Settlement | WorkloadFailed | NotAssessed
 
+HookOutcome = Settlement | WorkloadFailed | NotAssessed
 UnitState = (
     ScaledOut
     | NotLeader

@@ -22,7 +22,7 @@ import ops
 from cosl.reconciler import all_events, observe_events
 
 import core
-from utils import create_bucket, wait_for_s3
+from utils import create_bucket, probe_s3, wait_for_s3
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,8 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def dispatcher(self, event: ops.EventBase):
         """Decide what to do for any Juju event, by the name of the hook (or action) being run."""
-        match ops.jujucontext.JujuContext.from_environ():
+        context = ops.jujucontext.JujuContext.from_environ()
+        match context:
             case ops.jujucontext.JujuContext(action_name="reconcile"):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_reconcile_action(event)
@@ -83,8 +84,21 @@ class SeaweedfsK8S(ops.CharmBase):
         self._reconcile(core.ReconcileAll())
 
         state = self._unit_state()
-        if not isinstance(state, core.Healthy | core.NotAssessed):
-            event.fail(state.message)
+        match state:
+            case core.Healthy():
+                event.set_results({"buckets": ", ".join(self._existing_buckets())})
+            case core.NotAssessed():
+                pass  # nothing was attempted, so there is nothing to report
+            case _:
+                event.fail(state.message)
+
+    def _existing_buckets(self) -> list[str]:
+        """Return the names of the buckets the reconcile left in place."""
+        assert isinstance(self._outcome, core.Settlement)  # a healthy reconcile has settled
+        return [
+            str(self.model.config["bucket"]),
+            *(bucket.name for bucket in self._outcome.publications),
+        ]
 
     # Fetch
 
@@ -122,12 +136,12 @@ class SeaweedfsK8S(ops.CharmBase):
         host = socket.getfqdn() if relations else ""
         return core.BucketFacts(
             config_bucket=str(self.model.config["bucket"]),
+            endpoint_host=host,
             relations=tuple(
                 core.RelationFact(
                     id=relation.id,
                     name=relation.name,
                     active=relation.active,
-                    endpoint_host=host,
                 )
                 for relation in relations.values()
             ),
@@ -150,17 +164,17 @@ class SeaweedfsK8S(ops.CharmBase):
     def _reconcile_ready(self, scope: core.Scope):
         match scope:
             case core.ReconcileAll():
-                s3 = self._configure_workload()
+                answer = self._configure_workload()
             case core.ReconcileBuckets():
-                # The workload was not touched, so there is nothing to wait for: just look.
-                s3 = wait_for_s3(timeout=0)
+                # The workload was not touched, so there is nothing to wait for: one look.
+                answer = probe_s3()
             case other:
                 assert_never(other)
 
-        if isinstance(s3, core.WorkloadFailed):
-            self._outcome = s3
+        if isinstance(answer, core.WorkloadFailed):
+            self._outcome = answer
         else:
-            self._outcome = self._reconcile_buckets(s3)
+            self._outcome = self._reconcile_buckets(answer)
 
     def _configure_workload(self) -> core.S3Response | core.WorkloadFailed:
         """Push the config, add the pebble layer, replan, and wait until S3 answers."""
@@ -178,7 +192,7 @@ class SeaweedfsK8S(ops.CharmBase):
         # The workload may still be starting after the replan.
         return wait_for_s3()
 
-    def _reconcile_buckets(self, s3: core.S3Response) -> core.Settlement:
+    def _reconcile_buckets(self, answer: core.S3Response) -> core.Settlement:
         """Create the buckets and publish the data of those that exist.
 
         If S3 did not answer after the replan, nothing is attempted: every request would only
@@ -189,7 +203,7 @@ class SeaweedfsK8S(ops.CharmBase):
         }
         plan = core.plan_buckets(self._fetch_bucket_facts(relations))
 
-        match s3:
+        match answer:
             case core.NoReply(reason=reason):
                 settlement = core.settle_unreachable(plan, reason)
             case core.HttpReply():
@@ -210,6 +224,8 @@ class SeaweedfsK8S(ops.CharmBase):
         retries_done = 0
         step = core.next_retry(settlement, retries_done)
         while isinstance(step, core.RetryNow):
+            # Transient: the status set at the end of the hook overwrites this one. It exists
+            # so that a watcher sees, while the retries pause, that something is happening.
             self.unit.status = ops.MaintenanceStatus(step.message)
             sleep(step.delay)
             attempts += self._attempt(step.requests)

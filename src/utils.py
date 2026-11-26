@@ -29,6 +29,28 @@ def create_bucket(
     return _send("PUT", path, host, port, timeout)
 
 
+def probe_s3(
+    host: str = "localhost",
+    port: int = core.S3_PORT,
+    timeout: float = 5.0,
+) -> core.S3Response:
+    """Ask the S3 endpoint once whether it is up.
+
+    Any HTTP response (including an error status) counts as "up"; only connection-level
+    failures count as "down".
+
+    Args:
+        host: Hostname of the S3 endpoint.
+        port: Port of the S3 endpoint.
+        timeout: Seconds to wait for the endpoint to accept the connection and to answer.
+
+    Returns:
+        The HTTP status the endpoint answered with, or why there was no answer. Never raises
+        for a network or protocol error.
+    """
+    return _send("GET", "/", host, port, timeout)
+
+
 def wait_for_s3(
     host: str = "localhost",
     port: int = core.S3_PORT,
