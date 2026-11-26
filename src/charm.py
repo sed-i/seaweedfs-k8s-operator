@@ -16,7 +16,7 @@ from typing import Dict, Tuple
 
 import ops
 from cosl.reconciler import observe_events, reconcilable_events_k8s
-from ops.pebble import APIError
+from ops.pebble import APIError, ExecError
 
 import core
 from utils import create_bucket, wait_for_s3
@@ -116,7 +116,7 @@ class SeaweedfsK8S(ops.CharmBase):
             version_output, _ = container.exec(
                 ["/usr/bin/weed", "version"], timeout=30
             ).wait_output()
-        except APIError:
+        except (APIError, ExecError):
             return core.VersionUnavailable()
         return core.VersionOutput(version_output)
 
