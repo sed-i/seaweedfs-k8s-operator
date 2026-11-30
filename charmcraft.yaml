@@ -96,6 +96,18 @@ actions:
     description: |
       Recreate the world: re-run the full reconcile logic (workload config, pebble layer,
       buckets, relation data) from scratch, regardless of which event triggered it.
+  shell:
+    description: |
+      Run weed shell commands against the workload's master (port 9333) and filer (port 8888),
+      and return what they print, e.g. `fs.tree /buckets` or `s3.bucket.list`. Run `help` for
+      the list of commands. Several commands, one per line, run in a single session, so that
+      `lock` holds for the commands after it. The results are `output`, what the commands
+      print, and `messages`, what they say on stderr (errors, mostly), if anything.
+    params:
+      command:
+        type: string
+        description: The weed shell command(s) to run, one per line.
+    required: [command]
 
 # The containers and resources metadata apply to Kubernetes charms only.
 # See https://juju.is/docs/sdk/metadata-reference for a checklist and guidance.

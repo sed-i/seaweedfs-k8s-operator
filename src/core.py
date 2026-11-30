@@ -18,6 +18,10 @@ RELATION_NAME = "s3-credentials"
 STORAGE_PATH = "/data"
 CONFIG_PATH = "/config/s3.json"
 S3_PORT = 8333
+WEED_PATH = "/usr/bin/weed"
+# The ports `weed server` listens on by default; the layer does not override them.
+MASTER_PORT = 9333
+FILER_PORT = 8888
 
 # Bucket creation is retried this many times after the first attempt, pausing in between.
 BUCKET_RETRIES = 3
@@ -156,7 +160,7 @@ def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
                 "override": "replace",
                 "summary": "seaweedfs-k8s service",
                 "command": (
-                    "/usr/bin/weed server -filer -filer.maxMB=64 "
+                    f"{WEED_PATH} server -filer -filer.maxMB=64 "
                     f"-dir={STORAGE_PATH} "
                     f"-s3 -s3.config={CONFIG_PATH} "
                     "-ip.bind=0.0.0.0 "
@@ -637,3 +641,113 @@ def unit_status(state: UnitState) -> UnitStatus:
             return ShowActive()
         case other:
             assert_never(other)
+
+
+# ---------------------------------------------------------------------------------------------
+# Weed shell
+# ---------------------------------------------------------------------------------------------
+
+SHELL_TIMEOUT = 60  # seconds
+
+# Not attached to a terminal, `weed shell` still prints the servers it connected to on its first
+# line, and a prompt before each command it reads, and once more when its input ends.
+_SHELL_HEADER = re.compile(r"master: [^\n]*\n")
+_SHELL_PROMPT = "> "
+# On stderr, besides what the commands say, it logs what it is doing, and prints dots.
+_SHELL_LOG_LINE = re.compile(r"I\d{4} \d\d:\d\d:\d\d\.\d+ ")
+
+
+@dataclass(frozen=True)
+class ShellRequest:
+    """A `weed shell` session to run in the workload container, and what to type into it."""
+
+    argv: tuple[str, ...]
+    stdin: str
+    commands: int  # how many commands are in `stdin`
+
+
+@dataclass(frozen=True)
+class NothingToRun:
+    """The admin gave no command to run."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return "No command given. Example: command='fs.tree /buckets'"
+
+
+def plan_shell(command: str) -> ShellRequest | NothingToRun:
+    """Return the session that runs the commands, one per line, in a single `weed shell`.
+
+    One session, not one per command, so that commands that depend on the session (`lock`)
+    hold for those that follow.
+    """
+    lines = tuple(stripped for line in command.splitlines() if (stripped := line.strip()))
+    if not lines:
+        return NothingToRun()
+    argv = (
+        WEED_PATH,
+        "shell",
+        f"-master=localhost:{MASTER_PORT}",
+        f"-filer=localhost:{FILER_PORT}",
+    )
+    return ShellRequest(argv, "".join(f"{line}\n" for line in lines), len(lines))
+
+
+@dataclass(frozen=True)
+class ShellRan:
+    """The session ended, and this is what it printed."""
+
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class ShellFailed:
+    """The session could not be run to its end."""
+
+    reason: str
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin, on one line."""
+        return f"weed shell failed: {' '.join(self.reason.split())}"
+
+
+ShellOutcome = ShellRan | ShellFailed
+
+
+@dataclass(frozen=True)
+class ShellReport:
+    """What the commands printed, and what they said on stderr, without `weed shell`'s own."""
+
+    output: str
+    messages: str  # errors, but also notes such as "created bucket x"
+
+    def to_results(self) -> dict[str, str]:
+        """Return the action results; `messages` only if there are any."""
+        return {"output": self.output, **({"messages": self.messages} if self.messages else {})}
+
+
+def report_shell(request: ShellRequest, ran: ShellRan) -> ShellReport:
+    """Strip what `weed shell` prints around the commands' own output."""
+    return ShellReport(_shell_output(ran.stdout, request.commands), _shell_messages(ran.stderr))
+
+
+def _shell_output(stdout: str, commands: int) -> str:
+    header = _SHELL_HEADER.match(stdout)
+    body = stdout[header.end() :] if header else stdout
+    # A prompt always comes before the first command and after the last, whatever they printed.
+    body = body.removeprefix(_SHELL_PROMPT).removesuffix(_SHELL_PROMPT)
+    # N commands leave N-1 prompts between their outputs. If there are more, a command printed a
+    # prompt of its own and the prompts cannot be told apart: keep the output as it is.
+    outputs = body.split(_SHELL_PROMPT)
+    if len(outputs) != commands:
+        return body.strip()
+    # What a command printed may not end in a newline: keep it from running into the next one.
+    return "".join(o if not o or o.endswith("\n") else f"{o}\n" for o in outputs).strip()
+
+
+def _shell_messages(stderr: str) -> str:
+    lines = (line.lstrip(".").rstrip() for line in stderr.splitlines())
+    return "\n".join(line for line in lines if line and not _SHELL_LOG_LINE.match(line))

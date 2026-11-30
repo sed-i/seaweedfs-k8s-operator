@@ -736,3 +736,85 @@ def test_reconcile_action_shows_the_status_even_when_it_fails(ctx, create_bucket
 def test_reconcile_action_fails_without_pebble(ctx):
     with pytest.raises(testing.ActionFailed, match="Waiting for Pebble"):
         ctx.run(ctx.on.action("reconcile"), state(can_connect=False))
+
+
+# --- shell action --------------------------------------------------------------------------
+
+WEED_SHELL = ("/usr/bin/weed", "shell", "-master=localhost:9333", "-filer=localhost:8888")
+
+
+def shell_state(can_connect=True, leader=True, planned_units=1, **weed_shell):
+    execs = (WEED_VERSION, testing.Exec(WEED_SHELL, **weed_shell))
+    return testing.State(
+        containers=[container(can_connect, execs)],
+        leader=leader,
+        planned_units=planned_units,
+    )
+
+
+def run_shell(ctx, command, **kwargs):
+    return ctx.run(ctx.on.action("shell", params={"command": command}), shell_state(**kwargs))
+
+
+def test_the_shell_action_types_the_commands_into_weed_shell_and_returns_what_it_printed(ctx):
+    run_shell(
+        ctx,
+        "fs.tree /buckets\n\nfs.du /buckets",
+        stdout="master: localhost:9333 filer: localhost:8888\n"
+        "> buckets\n└──default-bucket\n> block:   1\tlogical size:        92\t/buckets\n> ",
+    )
+
+    assert ctx.action_results == {
+        "output": "buckets\n└──default-bucket\nblock:   1\tlogical size:        92\t/buckets"
+    }
+    [session] = ctx.exec_history["seaweedfs"]
+    assert session.command == list(WEED_SHELL)
+    assert session.stdin == "fs.tree /buckets\nfs.du /buckets\n"
+
+
+def test_the_shell_action_returns_the_messages_apart_from_the_output(ctx):
+    run_shell(
+        ctx,
+        "bogus",
+        stdout="master: localhost:9333 filer: localhost:8888\n> > ",
+        stderr="I1130 08:16:12.522555 masterclient.go:230 redirected\n.unknown command: bogus\n",
+    )
+
+    assert ctx.action_results == {"output": "", "messages": "unknown command: bogus"}
+
+
+@pytest.mark.parametrize(
+    "kwargs, reason",
+    [
+        ({"leader": False}, "Idle: only the leader unit is active"),
+        ({"planned_units": 2}, "scale to 1 unit"),
+        ({"can_connect": False}, "Waiting for Pebble"),
+    ],
+)
+def test_the_shell_action_does_not_run_where_the_workload_is_not_the_charms_to_run(
+    ctx, kwargs, reason
+):
+    with pytest.raises(testing.ActionFailed, match=reason):
+        run_shell(ctx, "fs.ls /buckets", **kwargs)
+
+    assert not ctx.exec_history.get("seaweedfs")
+
+
+def test_the_shell_action_fails_without_a_command(ctx):
+    with pytest.raises(testing.ActionFailed, match="No command given"):
+        run_shell(ctx, "  \n")
+
+    assert not ctx.exec_history.get("seaweedfs")
+
+
+def test_the_shell_action_fails_when_weed_shell_exits_with_an_error(ctx):
+    with pytest.raises(testing.ActionFailed, match="weed shell failed: .*exit code 1"):
+        run_shell(ctx, "fs.ls /buckets", return_code=1, stderr="boom")
+
+
+def test_the_shell_action_fails_when_pebble_cannot_run_it(ctx):
+    error = ops.pebble.APIError({}, 500, "Internal Server Error", "boom")
+
+    with patch("ops.model.Container.exec", side_effect=error):
+        with pytest.raises(testing.ActionFailed, match="weed shell failed: .*boom"):
+            run_shell(ctx, "fs.ls /buckets")

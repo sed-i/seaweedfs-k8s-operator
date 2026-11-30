@@ -497,3 +497,85 @@ def test_a_healthy_unit_is_active():
 
 def test_the_status_is_kept_when_nothing_new_is_known():
     assert core.unit_status(core.NotAssessed()) == core.KeepStatus()
+
+
+# --- Weed shell ----------------------------------------------------------------------------
+
+SHELL_HEADER = "master: localhost:9333 filer: localhost:8888\n"
+
+
+def test_shell_commands_run_in_one_session_against_the_servers_of_the_charm():
+    request = core.plan_shell("lock\n  s3.bucket.list \n\n")
+
+    assert request == core.ShellRequest(
+        argv=("/usr/bin/weed", "shell", "-master=localhost:9333", "-filer=localhost:8888"),
+        stdin="lock\ns3.bucket.list\n",
+        commands=2,
+    )
+
+
+@pytest.mark.parametrize("command", ["", "  \n\t\n"])
+def test_a_blank_command_is_nothing_to_run(command):
+    assert core.plan_shell(command) == core.NothingToRun()
+
+
+def shell_output(command, stdout):
+    request = core.plan_shell(command)
+    return core.report_shell(request, core.ShellRan(SHELL_HEADER + stdout, "")).output
+
+
+def test_the_header_and_the_prompts_are_stripped_from_the_output_of_one_command():
+    output = shell_output("s3.bucket.list", "> default-bucket\ns3-credentials-2\n> ")
+
+    assert output == "default-bucket\ns3-credentials-2"
+
+
+def test_the_outputs_of_several_commands_do_not_run_together():
+    output = shell_output(
+        "fs.cat /a\ns3.bucket.list", '> {"a": 1}> default-bucket\tsize:0\n> '
+    )
+
+    assert output == '{"a": 1}\ndefault-bucket\tsize:0'
+
+
+def test_a_command_that_printed_nothing_leaves_nothing():
+    assert shell_output("bogus\nfs.ls /buckets", "> > default-bucket\n> ") == "default-bucket"
+
+
+def test_the_output_of_a_single_command_is_kept_whole_even_if_it_contains_a_prompt():
+    assert shell_output("help", "> Type: help <command> > file\n> ") == (
+        "Type: help <command> > file"
+    )
+
+
+def test_the_output_of_several_commands_is_kept_as_it_is_when_the_prompts_cannot_be_told_apart():
+    # One of the commands printed a prompt of its own: there are more prompts than commands.
+    output = shell_output("fs.cat /a\nfs.cat /b", "> a> b\n> c\n> ")
+
+    assert output == "a> b\n> c"
+
+
+def test_the_messages_are_what_the_commands_said_on_stderr_without_the_logging():
+    stderr = (
+        "I1130 08:16:12.522555 masterclient.go:230 master localhost:9333 redirected to leader\n"
+        ".I1130 08:16:12.600000 masterclient.go:230 master localhost:9333 connected\n"
+        ".unknown command: bogus\n"
+    )
+    request = core.plan_shell("bogus")
+
+    report = core.report_shell(request, core.ShellRan(f"{SHELL_HEADER}> > ", stderr))
+
+    assert report == core.ShellReport(output="", messages="unknown command: bogus")
+    assert report.to_results() == {"output": "", "messages": "unknown command: bogus"}
+
+
+def test_there_is_no_messages_result_without_messages():
+    report = core.ShellReport(output="default-bucket", messages="")
+
+    assert report.to_results() == {"output": "default-bucket"}
+
+
+def test_a_failed_shell_is_reported_on_one_line():
+    failure = core.ShellFailed("non-zero exit code 1\nstderr=boom")
+
+    assert failure.message == "weed shell failed: non-zero exit code 1 stderr=boom"

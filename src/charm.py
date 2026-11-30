@@ -51,6 +51,9 @@ class SeaweedfsK8S(ops.CharmBase):
             case ops.jujucontext.JujuContext(action_name="reconcile"):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_reconcile_action(event)
+            case ops.jujucontext.JujuContext(action_name="shell"):
+                assert isinstance(event, ops.ActionEvent)
+                self._on_shell_action(event)
             # The workload (config file, pebble layer, service) is restored only when it may be
             # gone or out of date: the container restarted, a new leader, a new charm revision.
             # On every other hook it is left as it is, so that what an admin does to it by hand
@@ -92,6 +95,37 @@ class SeaweedfsK8S(ops.CharmBase):
             case _:
                 event.fail(state.message)
 
+    def _on_shell_action(self, event: ops.ActionEvent):
+        """Run `weed shell` commands in the workload container, and return what they printed."""
+        gated = core.gate(self._unit_facts)
+        if not isinstance(gated, core.Ready):
+            event.fail(gated.message)
+            return
+
+        request = core.plan_shell(str(event.params["command"]))
+        if isinstance(request, core.NothingToRun):
+            event.fail(request.message)
+            return
+
+        outcome = self._run_shell(request)
+        match outcome:
+            case core.ShellRan():
+                event.set_results(core.report_shell(request, outcome).to_results())
+            case core.ShellFailed():
+                event.fail(outcome.message)
+            case other:
+                assert_never(other)
+
+    def _run_shell(self, request: core.ShellRequest) -> core.ShellOutcome:
+        try:
+            stdout, stderr = self._container.exec(
+                list(request.argv), stdin=request.stdin, timeout=core.SHELL_TIMEOUT
+            ).wait_output()
+        except ops.pebble.Error as e:
+            logger.warning("weed shell failed: %s", e)
+            return core.ShellFailed(str(e))
+        return core.ShellRan(stdout, stderr or "")
+
     def _existing_buckets(self) -> list[str]:
         """Return the names of the buckets the reconcile left in place."""
         assert isinstance(self._outcome, core.Settlement)  # a healthy reconcile has settled
@@ -123,7 +157,7 @@ class SeaweedfsK8S(ops.CharmBase):
     def _fetch_workload_version(self) -> core.WorkloadVersion:
         try:
             output, _ = self._container.exec(
-                ["/usr/bin/weed", "version"], timeout=30
+                [core.WEED_PATH, "version"], timeout=30
             ).wait_output()
         except ops.pebble.Error as e:
             # The version is only a label: do not let it stop the reconcile.
