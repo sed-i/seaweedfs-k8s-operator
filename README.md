@@ -11,7 +11,7 @@ s3 endpoint.
 ## Compared to s3-integrator
 ### Relation data
 This charm writes the relation data with the `s3` charm library (`charms.data_platform_libs.v0.s3`),
-but without waiting for the requirer to ask for a bucket.
+but without waiting for the requirer to ask for a bucket, and without the library's event observers.
 For a related charm, relation data may look like this:
 
 ```yaml
@@ -21,14 +21,12 @@ For a related charm, relation data may look like this:
     application-data:
       access-key: placeholder
       bucket: relation-7
-      data: '{"bucket": "relation-7"}'
       endpoint: http://swfs-0.swfs-endpoints.welcome-k8s.svc.cluster.local:8333
       secret-key: placeholder
 ```
 
-The `data` key is kept by the library: the requirer's last request, as JSON. Here the requirer
-asked for the bucket `relation-7`, as mimir does, and that is the one it got. If it asks for
-none, it gets `s3-credentials-<relation id>`. No config options needed.
+Here the requirer asked for the bucket `relation-7`, as mimir does, and that is the one it got.
+If it asks for none, it gets `s3-credentials-<relation id>`. No config options needed.
 
 ### Bucket name
 In the past there has been some confusion about who decides on the bucket name - the requesting charm

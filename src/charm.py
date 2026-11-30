@@ -15,6 +15,7 @@ with one, only the leader does anything (see `core.gate`).
 import logging
 import os
 import socket
+from functools import cached_property
 from time import sleep
 from typing import assert_never
 
@@ -31,6 +32,24 @@ logger = logging.getLogger(__name__)
 OBSERVED_EVENTS = {*all_events, ops.ActionEvent}
 
 
+class _S3Publisher(S3Provider):
+    """The s3 lib's provider, for its setters only: without the observer its `__init__` adds.
+
+    The charm reconciles the relation data itself, on every event that may change it (see
+    `SeaweedfsK8S.dispatcher`). The lib's `relation_changed` observer would only write a `data`
+    bookkeeping key into our databag and emit `credentials_requested`, which nothing observes.
+    """
+
+    def __init__(self, charm: ops.CharmBase, relation_name: str):
+        # Skip `S3Provider.__init__`, which registers the observer: initialize the `ops.Object`,
+        # then set what the setters read (through `update_connection_info`), as the lib does.
+        super(S3Provider, self).__init__(charm, relation_name)
+        self.charm = charm
+        self.local_app = charm.model.app
+        self.local_unit = charm.unit
+        self.relation_name = relation_name
+
+
 class SeaweedfsK8S(ops.CharmBase):
     """Charm the application."""
 
@@ -41,8 +60,6 @@ class SeaweedfsK8S(ops.CharmBase):
         # What this hook came to; read by `_update_unit_status`. Until a reconcile has attempted
         # something, nothing new is known, so the status is left as it was.
         self._outcome: core.HookOutcome = core.NotAssessed()
-        # Writes the relation data, so that its keys are the interface's, not ours.
-        self._s3 = S3Provider(self, core.RELATION_NAME)
         observe_events(self, OBSERVED_EVENTS, self.dispatcher)
 
     # Dispatch
@@ -258,6 +275,11 @@ class SeaweedfsK8S(ops.CharmBase):
         if settlement.failures:
             logger.warning("Bucket failures: %s", core.summarize(settlement.failures))
         return settlement
+
+    @cached_property
+    def _s3(self) -> _S3Publisher:
+        # Created on first use, while publishing; once per hook, as ops allows only one.
+        return _S3Publisher(self, core.RELATION_NAME)
 
     def _publish(self, publication: core.Publication):
         """Write the relation data of a bucket that exists."""

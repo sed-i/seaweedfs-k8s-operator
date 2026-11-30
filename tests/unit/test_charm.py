@@ -191,6 +191,21 @@ def test_a_request_is_met_as_soon_as_the_requirer_makes_it(ctx, create_bucket):
     assert out.get_relation(relation.id).local_app_data["bucket"] == "mimir-data"
 
 
+def test_the_relation_data_holds_only_the_keys_of_the_interface(ctx):
+    relation = requesting_relation()
+
+    out = ctx.run(
+        ctx.on.relation_changed(relation), state(relations=[relation], config_bucket=None)
+    )
+
+    assert set(out.get_relation(relation.id).local_app_data) == {
+        "access-key",
+        "bucket",
+        "endpoint",
+        "secret-key",
+    }
+
+
 def test_the_bucket_a_relation_gets_follows_the_config_option(ctx):
     relation = requesting_relation()
 
