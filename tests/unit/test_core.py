@@ -129,7 +129,7 @@ def test_unparsable_output_gives_unknown_version(output):
 
 def make_facts(**overrides):
     facts = {
-        "config_bucket": "default-bucket",
+        "config_bucket": None,
         "endpoint_host": "swfs-0.svc",
         "relations": (),
     }
@@ -137,77 +137,132 @@ def make_facts(**overrides):
     return core.BucketFacts(**facts)
 
 
-def relation(id, active=True):
-    return core.RelationFact(id=id, name="s3-credentials", active=active)
+def relation(id, active=True, requested=""):
+    return core.RelationFact(
+        id=id, name="s3-credentials", active=active, requested_bucket=requested
+    )
 
 
 def names(plan):
     return [request.name for request in plan.requests]
 
 
-def test_config_bucket_is_always_planned_first():
-    plan = core.plan_buckets(make_facts(relations=(relation(7),)))
-    assert plan.requests[0] == core.ConfigBucket("default-bucket")
+def published(plan):
+    return [(p.relation_id, p.credentials.bucket) for p in plan.publications]
+
+
+def test_nothing_is_planned_without_a_config_bucket_or_a_relation():
+    assert core.plan_buckets(make_facts()) == core.BucketPlan((), (), ())
+
+
+def test_config_bucket_is_planned_first():
+    plan = core.plan_buckets(make_facts(config_bucket="my-bucket", relations=(relation(7),)))
+    assert names(plan) == ["my-bucket", "s3-credentials-7"]
     assert plan.invalid == ()
 
 
 def test_each_active_relation_gets_a_bucket_named_after_it():
     plan = core.plan_buckets(make_facts(relations=(relation(3), relation(8))))
-    assert names(plan) == ["default-bucket", "s3-credentials-3", "s3-credentials-8"]
+    assert names(plan) == ["s3-credentials-3", "s3-credentials-8"]
+    assert published(plan) == [(3, "s3-credentials-3"), (8, "s3-credentials-8")]
 
 
 def test_departing_relations_are_skipped():
     plan = core.plan_buckets(make_facts(relations=(relation(1), relation(2, active=False))))
-    assert names(plan) == ["default-bucket", "s3-credentials-1"]
+    assert names(plan) == ["s3-credentials-1"]
+    assert published(plan) == [(1, "s3-credentials-1")]
+
+
+def test_the_bucket_a_requirer_asks_for_is_created_in_addition_and_published():
+    plan = core.plan_buckets(make_facts(relations=(relation(5, requested="mimir-data"),)))
+    assert names(plan) == ["s3-credentials-5", "mimir-data"]
+    assert published(plan) == [(5, "mimir-data")]
+
+
+def test_the_config_bucket_is_published_over_everything_else():
+    plan = core.plan_buckets(
+        make_facts(
+            config_bucket="mine",
+            relations=(relation(5, requested="mimir-data"), relation(6)),
+        )
+    )
+    assert names(plan) == ["mine", "s3-credentials-5", "mimir-data", "s3-credentials-6"]
+    assert published(plan) == [(5, "mine"), (6, "mine")]
+
+
+def test_a_bucket_is_planned_once_however_many_ask_for_it():
+    plan = core.plan_buckets(
+        make_facts(
+            config_bucket="shared",
+            relations=(relation(1, requested="shared"), relation(2, requested="shared")),
+        )
+    )
+    assert names(plan) == ["shared", "s3-credentials-1", "s3-credentials-2"]
 
 
 def test_relation_data_contract():
     plan = core.plan_buckets(make_facts(relations=(relation(4),)))
-    request = plan.requests[1]
-    assert isinstance(request, core.RelationBucket)
-    assert request.relation_id == 4
-    assert request.credentials.to_databag() == {
-        "endpoint": "http://swfs-0.svc:8333",
-        "access-key": "placeholder",
-        "secret-key": "placeholder",
-        "bucket": "s3-credentials-4",
-    }
-
-
-def test_relation_data_keys_are_sorted():
-    request = core.plan_buckets(make_facts(relations=(relation(4),))).requests[1]
-    assert isinstance(request, core.RelationBucket)
-    keys = list(request.credentials.to_databag())
-    assert keys == sorted(keys)
+    assert plan.publications == (
+        core.Publication(
+            4,
+            core.S3Credentials(
+                endpoint="http://swfs-0.svc:8333",
+                access_key="placeholder",
+                secret_key="placeholder",
+                bucket="s3-credentials-4",
+            ),
+        ),
+    )
 
 
 @pytest.mark.parametrize("name", ["default-bucket", "abc", "my.bucket-1", "a" * 63, "0a0"])
-def test_valid_config_bucket_names_are_planned(name):
-    plan = core.plan_buckets(make_facts(config_bucket=name))
-    assert plan.requests == (core.ConfigBucket(name),)
-    assert plan.invalid == ()
+def test_valid_bucket_names_are_planned(name):
+    config = core.plan_buckets(make_facts(config_bucket=name))
+    assert config.requests == (core.BucketRequest(name),)
+    assert config.invalid == ()
+
+    requested = core.plan_buckets(make_facts(relations=(relation(1, requested=name),)))
+    assert names(requested) == ["s3-credentials-1", name]
+    assert requested.invalid == ()
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "",
-        "ab",
-        "a" * 64,
-        "My-Bucket",
-        "my bucket",
-        "my_bucket",
-        "a/b",
-        "-abc",
-        "abc-",
-        ".abc",
-        "a..b",
-    ],
-)
+INVALID_NAMES = [
+    "",
+    "ab",
+    "a" * 64,
+    "My-Bucket",
+    "my bucket",
+    "my_bucket",
+    "a/b",
+    "-abc",
+    "abc-",
+    ".abc",
+    "a..b",
+]
+
+
+@pytest.mark.parametrize("name", INVALID_NAMES)
 def test_invalid_config_bucket_names_are_not_planned(name):
     plan = core.plan_buckets(make_facts(config_bucket=name, relations=(relation(1),)))
     assert names(plan) == ["s3-credentials-1"]  # the relation buckets are not held back
+    assert published(plan) == [(1, "s3-credentials-1")]
     assert plan.invalid == (core.InvalidName(name),)
+
+
+@pytest.mark.parametrize("name", INVALID_NAMES[1:])  # an empty name is no request
+def test_invalid_requested_bucket_names_are_not_planned(name):
+    plan = core.plan_buckets(make_facts(relations=(relation(1, requested=name),)))
+    assert names(plan) == ["s3-credentials-1"]
+    assert published(plan) == [(1, "s3-credentials-1")]
+    assert plan.invalid == (core.InvalidName(name),)
+
+
+def test_an_invalid_requested_name_does_not_stand_in_the_way_of_the_config_bucket():
+    plan = core.plan_buckets(
+        make_facts(config_bucket="mine", relations=(relation(1, requested="My Bucket"),))
+    )
+    assert published(plan) == [(1, "mine")]
+    assert plan.invalid == (core.InvalidName("My Bucket"),)
 
 
 def test_invalid_name_says_what_is_wrong():
@@ -221,39 +276,39 @@ def test_invalid_name_says_what_is_wrong():
 
 @pytest.mark.parametrize("status", [200, 201, 204, 299, 409])
 def test_bucket_exists_after_success_or_conflict(status):
-    attempt = core.Attempt(core.ConfigBucket("b"), core.HttpReply(status))
+    attempt = core.Attempt(core.BucketRequest("b"), core.HttpReply(status))
     assert core.judge_bucket(attempt) == core.BucketReady()
 
 
 @pytest.mark.parametrize("status", [500, 502, 503, 599])
 def test_server_errors_may_heal(status):
-    request = core.ConfigBucket("b")
+    request = core.BucketRequest("b")
     attempt = core.Attempt(request, core.HttpReply(status))
     assert core.judge_bucket(attempt) == core.ServerError(request, status)
 
 
 @pytest.mark.parametrize("status", [199, 300, 301, 400, 403, 404])
 def test_other_statuses_are_refusals(status):
-    request = core.ConfigBucket("b")
+    request = core.BucketRequest("b")
     attempt = core.Attempt(request, core.HttpReply(status))
     assert core.judge_bucket(attempt) == core.Rejected(request, status)
 
 
 @pytest.mark.parametrize("status", [408, 429])
 def test_asking_to_try_again_later_may_heal(status):
-    request = core.ConfigBucket("b")
+    request = core.BucketRequest("b")
     attempt = core.Attempt(request, core.HttpReply(status))
     assert core.judge_bucket(attempt) == core.ServerError(request, status)
 
 
 def test_no_reply_is_unreachable_with_the_cause():
-    request = core.ConfigBucket("b")
+    request = core.BucketRequest("b")
     attempt = core.Attempt(request, core.NoReply("refused"))
     assert core.judge_bucket(attempt) == core.Unreachable(request, "refused")
 
 
 def test_failures_say_what_went_wrong():
-    request = core.ConfigBucket("b")
+    request = core.BucketRequest("b")
     assert core.Unreachable(request, "refused").message == "S3 endpoint unreachable: refused"
     assert core.ServerError(request, 503).message == "Cannot create bucket 'b': HTTP 503"
     assert core.Rejected(request, 403).message == "Cannot create bucket 'b': HTTP 403"
@@ -262,62 +317,83 @@ def test_failures_say_what_went_wrong():
 # --- Settling a batch of attempts ----------------------------------------------------------
 
 
-def plan_of(*requests, invalid=()):
-    return core.BucketPlan(requests=requests, invalid=invalid)
+def plan_of(*requests, publications=(), invalid=()):
+    return core.BucketPlan(requests=requests, publications=publications, invalid=invalid)
 
 
-def relation_bucket(id):
+def publication(id, bucket=None):
     credentials = core.S3Credentials(
         endpoint="http://swfs-0.svc:8333",
         access_key="a",
         secret_key="s",
-        bucket=f"s3-credentials-{id}",
+        bucket=bucket or f"s3-credentials-{id}",
     )
-    return core.RelationBucket(id, credentials)
+    return core.Publication(id, credentials)
+
+
+def request(name):
+    return core.BucketRequest(name)
 
 
 def test_settle_nothing():
-    assert core.settle(plan_of(), ()) == core.Settlement(publications=(), failures=())
+    assert core.settle(plan_of(), ()) == core.Settlement(
+        publications=(), failures=(), buckets=()
+    )
 
 
-def test_settle_publishes_each_relation_bucket_that_exists():
-    config, one, two = core.ConfigBucket("b"), relation_bucket(1), relation_bucket(2)
+def test_settle_publishes_each_relation_whose_bucket_exists():
+    config, one, two = request("b"), request("s3-credentials-1"), request("s3-credentials-2")
     settlement = core.settle(
-        plan_of(config, one, two),
+        plan_of(config, one, two, publications=(publication(1), publication(2))),
         (
             core.Attempt(config, core.HttpReply(200)),
             core.Attempt(one, core.HttpReply(200)),
             core.Attempt(two, core.HttpReply(409)),
         ),
     )
-    assert settlement.publications == (one, two)
+    assert settlement.publications == (publication(1), publication(2))
+    assert settlement.buckets == ("b", "s3-credentials-1", "s3-credentials-2")
     assert settlement.failures == ()
 
 
-def test_settle_does_not_publish_for_a_bucket_that_failed():
-    one, two = relation_bucket(1), relation_bucket(2)
+def test_settle_publishes_the_bucket_a_relation_was_given_not_the_one_named_after_it():
+    own, given = request("s3-credentials-1"), request("mine")
     settlement = core.settle(
-        plan_of(one, two),
+        plan_of(own, given, publications=(publication(1, bucket="mine"),)),
+        (
+            core.Attempt(own, core.NoReply("refused")),
+            core.Attempt(given, core.HttpReply(200)),
+        ),
+    )
+    assert settlement.publications == (publication(1, bucket="mine"),)
+    assert settlement.failures == (core.Unreachable(own, "refused"),)
+
+
+def test_settle_does_not_publish_for_a_bucket_that_failed():
+    one, two = request("s3-credentials-1"), request("s3-credentials-2")
+    settlement = core.settle(
+        plan_of(one, two, publications=(publication(1), publication(2))),
         (
             core.Attempt(one, core.NoReply("refused")),
             core.Attempt(two, core.HttpReply(200)),
         ),
     )
-    assert settlement.publications == (two,)
+    assert settlement.publications == (publication(2),)
+    assert settlement.buckets == ("s3-credentials-2",)
     assert settlement.failures == (core.Unreachable(one, "refused"),)
 
 
 def test_settle_lets_a_later_attempt_replace_an_earlier_one():
-    one, two = relation_bucket(1), relation_bucket(2)
+    one, two = request("s3-credentials-1"), request("s3-credentials-2")
     settlement = core.settle(
-        plan_of(one, two),
+        plan_of(one, two, publications=(publication(1), publication(2))),
         (
             core.Attempt(one, core.NoReply("refused")),
             core.Attempt(two, core.HttpReply(200)),
             core.Attempt(one, core.HttpReply(200)),  # the retry
         ),
     )
-    assert settlement.publications == (one, two)
+    assert settlement.publications == (publication(1), publication(2))
     assert settlement.failures == ()
 
 
@@ -331,16 +407,17 @@ def test_settle_refuses_a_plan_that_was_not_attempted():
     # A request that was planned but never attempted is a bug of the caller: it must not pass
     # for a bucket that exists, nor vanish.
     with pytest.raises(KeyError):
-        core.settle(plan_of(relation_bucket(1)), ())
+        core.settle(plan_of(request("s3-credentials-1")), ())
 
 
 def test_settle_unreachable_reports_every_request_and_publishes_nothing():
-    one = relation_bucket(1)
-    config = core.ConfigBucket("b")
+    one = request("s3-credentials-1")
+    config = request("b")
     invalid = core.InvalidName("a b")
-    plan = core.BucketPlan(requests=(config, one), invalid=(invalid,))
+    plan = plan_of(config, one, publications=(publication(1),), invalid=(invalid,))
     settlement = core.settle_unreachable(plan, "refused")
     assert settlement.publications == ()
+    assert settlement.buckets == ()
     assert settlement.failures == (
         invalid,
         core.Unreachable(config, "refused"),
@@ -352,7 +429,7 @@ def test_settle_unreachable_reports_every_request_and_publishes_nothing():
 
 
 def settlement_of(*failures):
-    return core.Settlement(publications=(), failures=failures)
+    return core.Settlement(publications=(), failures=failures, buckets=())
 
 
 def test_nothing_failed_nothing_to_retry():
@@ -360,7 +437,7 @@ def test_nothing_failed_nothing_to_retry():
 
 
 def test_only_the_buckets_that_may_heal_are_retried():
-    one, two, three = relation_bucket(1), relation_bucket(2), relation_bucket(3)
+    one, two, three = request("one"), request("two"), request("three")
     step = core.next_retry(
         settlement_of(
             core.Unreachable(one, "refused"),
@@ -374,12 +451,12 @@ def test_only_the_buckets_that_may_heal_are_retried():
 
 
 def test_a_refusal_is_not_retried():
-    failures = (core.Rejected(core.ConfigBucket("b"), 403), core.InvalidName("a b"))
+    failures = (core.Rejected(core.BucketRequest("b"), 403), core.InvalidName("a b"))
     assert core.next_retry(settlement_of(*failures), 0) == core.GiveUp()
 
 
 def test_retries_are_numbered_and_limited():
-    failure = core.Unreachable(core.ConfigBucket("b"), "refused")
+    failure = core.Unreachable(core.BucketRequest("b"), "refused")
     numbers = []
     for done in range(core.BUCKET_RETRIES + 1):
         step = core.next_retry(settlement_of(failure), done)
@@ -388,7 +465,7 @@ def test_retries_are_numbered_and_limited():
 
 
 def test_retry_message_counts_the_retries():
-    failure = core.Unreachable(core.ConfigBucket("b"), "refused")
+    failure = core.Unreachable(core.BucketRequest("b"), "refused")
     step = core.next_retry(settlement_of(failure), 1)
     assert isinstance(step, core.RetryNow)
     assert step.message == "Retrying bucket creation (2/3)"
@@ -396,8 +473,8 @@ def test_retry_message_counts_the_retries():
 
 # --- Unit state ----------------------------------------------------------------------------
 
-REFUSED = core.Unreachable(core.ConfigBucket("b"), "refused")
-FORBIDDEN = core.Rejected(core.ConfigBucket("b"), 403)
+REFUSED = core.Unreachable(core.BucketRequest("b"), "refused")
+FORBIDDEN = core.Rejected(core.BucketRequest("b"), 403)
 
 
 def test_a_non_leader_is_not_supported_whatever_else_is_going_on():
@@ -434,8 +511,8 @@ def test_a_refusal_beats_an_unreachable_endpoint():
 
 
 def test_the_same_failure_is_reported_once_and_in_order():
-    other = core.Unreachable(core.ConfigBucket("c"), "refused")
-    server = core.ServerError(core.ConfigBucket("d"), 503)
+    other = core.Unreachable(core.BucketRequest("c"), "refused")
+    server = core.ServerError(core.BucketRequest("d"), 503)
     state = core.unit_state(unit(), settlement_of(server, REFUSED, other))
     assert isinstance(state, core.WaitingForS3)
     assert state.message == "Cannot create bucket 'd': HTTP 503; S3 endpoint unreachable: refused"

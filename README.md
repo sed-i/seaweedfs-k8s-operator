@@ -10,7 +10,8 @@ s3 endpoint.
 
 ## Compared to s3-integrator
 ### Relation data
-This charm does not use the s3 library. Instead, it renderes the relation data itself.
+This charm writes the relation data with the `s3` charm library (`charms.data_platform_libs.v0.s3`),
+but without waiting for the requirer to ask for a bucket.
 For a related charm, relation data may look like this:
 
 ```yaml
@@ -19,27 +20,36 @@ For a related charm, relation data may look like this:
     related-endpoint: s3-credentials
     application-data:
       access-key: placeholder
-      bucket: s3-credentials-7
+      bucket: relation-7
+      data: '{"bucket": "relation-7"}'
       endpoint: http://swfs-0.swfs-endpoints.welcome-k8s.svc.cluster.local:8333
       secret-key: placeholder
 ```
 
-Note that the bucket name is automatically derived from the relation id. No config options needed.
+The `data` key is kept by the library: the requirer's last request, as JSON. Here the requirer
+asked for the bucket `relation-7`, as mimir does, and that is the one it got. If it asks for
+none, it gets `s3-credentials-<relation id>`. No config options needed.
 
 ### Bucket name
 In the past there has been some confusion about who decides on the bucket name - the requesting charm
 (e.g. mimir, loki, tempo), or the s3-integrator charm. It seems like everyone agrees now that it's the
 s3-integrator where the bucket name should be set (via config option).
 
-In this charm, the same principle holds, but the name of a relation's bucket is not configurable, because:
+In this charm, the same principle holds: if the `bucket` config option is set, every relation gets
+that bucket, whatever the requirer asks for. Unlike with s3-integrator, setting it is not needed,
+because:
 1. For testing purposes, we don't care that the bucket name is not fixed.
 2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
    app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
 
-The `bucket` config option (default: `default-bucket`) names an additional bucket, which the leader
-unit creates if it does not exist. It does not affect the per-relation buckets. The name must be a
-valid S3 bucket name (3-63 lowercase letters, digits, hyphens or dots, starting and ending with a
-letter or digit); an invalid name puts the unit in blocked status.
+The leader unit creates the buckets that do not exist yet: the one of the config option, if set; the
+one that each requirer asks for; and, in addition, `s3-credentials-<relation id>` for each relation,
+which is a name to count on. The config option is not set by default.
+
+A bucket name must be a valid S3 bucket name (3-63 lowercase letters, digits, hyphens or dots,
+starting and ending with a letter or digit). An invalid name, from the config option or from a
+requirer, puts the unit in blocked status. The relation then gets the next valid bucket in the
+order above: the one it asked for, or the one named after it.
 
 ## Usage example
 A sample bundle, which relates mimir to swfs, is in
@@ -94,33 +104,31 @@ The `shell` action runs [`weed shell`](https://github.com/seaweedfs/seaweedfs/wi
 commands in the workload container, against the master (port 9333) and the filer (port 8888) of
 the charm, and returns what they print.
 
-Per-relation buckets are named `s3-credentials-<relation id>` (see `juju status --relations`),
-next to the bucket from the `bucket` config option. Each bucket is a directory under `/buckets`
-in the filer.
+Besides the bucket that each relation gets (see above), `s3-credentials-<relation id>` is created for
+each relation (see `juju status --relations` for the ids). Each bucket is a directory under
+`/buckets` in the filer.
 
 ```bash
 juju run swfs/0 shell command="s3.bucket.list"      # buckets, with size and chunk count
 juju run swfs/0 shell command="fs.tree /buckets"    # every bucket, with its contents
-juju run swfs/0 shell command="fs.ls -l /buckets/s3-credentials-7"   # one bucket, long format
+juju run swfs/0 shell command="fs.ls -l /buckets/relation-7"   # one bucket, long format
 juju run swfs/0 shell command="fs.du /buckets"      # logical size of all buckets
-juju run swfs/0 shell command="fs.cat /buckets/s3-credentials-7/path/to/object"
+juju run swfs/0 shell command="fs.cat /buckets/relation-7/path/to/object"
 juju run swfs/0 shell command="help"                # all the commands
 ```
 
-For example, with mimir related to swfs, `fs.tree /buckets` shows that mimir has written its
-cluster seed file into the bucket of its relation:
+For example, with mimir related to swfs, `fs.tree` shows that mimir has written its cluster seed
+file into the bucket it asked for:
 
 ```
-$ juju run swfs/0 shell command="fs.tree /buckets"
+$ juju run swfs/0 shell command="fs.tree /buckets/relation-7"
 ...
 output: |-
-  buckets
-  ├──default-bucket
-  └──s3-credentials-7
-      └──blocks
-          └──__mimir_cluster
-              └──mimir_cluster_seed.json
-  5 directories, 1 files
+  relation-7
+  └──blocks
+      └──__mimir_cluster
+          └──mimir_cluster_seed.json
+  3 directories, 1 files
 ```
 
 Notes:

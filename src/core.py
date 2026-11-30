@@ -246,13 +246,14 @@ class RelationFact:
     id: int
     name: str
     active: bool  # False while the relation is being broken: still listed, but going away
+    requested_bucket: str  # what the requirer asks for; empty if it has not asked (yet)
 
 
 @dataclass(frozen=True)
 class BucketFacts:
     """Everything the bucket decisions depend on."""
 
-    config_bucket: str
+    config_bucket: str | None  # None if the `bucket` config option is not set
     endpoint_host: str  # the host at which the related apps reach the S3 endpoint
     relations: tuple[RelationFact, ...]
 
@@ -266,37 +267,22 @@ class S3Credentials:
     secret_key: str
     bucket: str
 
-    def to_databag(self) -> dict[str, str]:
-        """Return the relation data to publish, with sorted keys."""
-        return {
-            "access-key": self.access_key,
-            "bucket": self.bucket,
-            "endpoint": self.endpoint,
-            "secret-key": self.secret_key,
-        }
-
 
 @dataclass(frozen=True)
-class ConfigBucket:
-    """The bucket named by the `bucket` config option."""
+class BucketRequest:
+    """A bucket to create."""
 
     name: str
 
 
 @dataclass(frozen=True)
-class RelationBucket:
-    """The bucket of one relation, and the relation data to publish once the bucket exists."""
+class Publication:
+    """The relation data of one relation, to publish once its bucket exists."""
 
     relation_id: int
     credentials: S3Credentials
 
-    @property
-    def name(self) -> str:
-        """Return the name of the bucket."""
-        return self.credentials.bucket
 
-
-BucketRequest = ConfigBucket | RelationBucket
 _BUCKET_NAME_RULE = (
     "use 3-63 lowercase letters, digits, hyphens or dots, with no two dots in a row, "
     "starting and ending with a letter or digit"
@@ -304,9 +290,16 @@ _BUCKET_NAME_RULE = (
 _BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 
 
+def _is_valid(name: str) -> bool:
+    return bool(_BUCKET_NAME.fullmatch(name)) and ".." not in name
+
+
 @dataclass(frozen=True)
 class InvalidName:
-    """The `bucket` config option is not a valid S3 bucket name, so no request was made."""
+    """The `bucket` config option, or the bucket a requirer asks for, is not a valid name.
+
+    No request was made for it.
+    """
 
     name: str
 
@@ -318,33 +311,55 @@ class InvalidName:
 
 @dataclass(frozen=True)
 class BucketPlan:
-    """The buckets to create, and the names that cannot be created at all."""
+    """The buckets to create, the relation data to publish, and the names that are invalid."""
 
     requests: tuple[BucketRequest, ...]
+    publications: tuple[Publication, ...]  # for the buckets to be created, once they exist
     invalid: tuple[InvalidName, ...]
 
 
 def plan_buckets(facts: BucketFacts) -> BucketPlan:
-    """Return the buckets to create: the config one first, then one per active relation."""
-    requests: list[BucketRequest] = []
+    """Return the buckets to create, and the relation data to publish once they exist.
+
+    Every active relation is published the first of these buckets that is valid: the one of the
+    `bucket` config option, because the admin wants it over anything else; the one the requirer
+    asks for; one named after the relation. All of them are created, each once, whatever the
+    number of reasons to: a requirer that is published another bucket still gets the one it asked
+    for, and the one named after its relation.
+    """
+    names: dict[str, None] = {}  # in order of appearance, without repeats
     invalid: list[InvalidName] = []
 
-    if _BUCKET_NAME.fullmatch(facts.config_bucket) and ".." not in facts.config_bucket:
-        requests.append(ConfigBucket(facts.config_bucket))
-    else:
-        invalid.append(InvalidName(facts.config_bucket))
+    config = facts.config_bucket
+    if config is not None:
+        if _is_valid(config):
+            names[config] = None
+        else:
+            invalid.append(InvalidName(config))
+            config = None
 
+    publications: list[Publication] = []
     for relation in facts.relations:
         if not relation.active:
             continue
+        derived = f"{relation.name}-{relation.id}"
+        names[derived] = None
+        requested = relation.requested_bucket
+        if requested and _is_valid(requested):
+            names[requested] = None
+        elif requested:
+            invalid.append(InvalidName(requested))
+            requested = ""
         credentials = S3Credentials(
             endpoint=f"http://{facts.endpoint_host}:{S3_PORT}",
             access_key="placeholder",
             secret_key="placeholder",
-            bucket=f"{relation.name}-{relation.id}",
+            bucket=config or requested or derived,
         )
-        requests.append(RelationBucket(relation.id, credentials))
-    return BucketPlan(tuple(requests), tuple(invalid))
+        publications.append(Publication(relation.id, credentials))
+    return BucketPlan(
+        tuple(BucketRequest(name) for name in names), tuple(publications), tuple(invalid)
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -447,10 +462,11 @@ def judge_bucket(attempt: Attempt) -> BucketReady | BucketFailure:
 
 @dataclass(frozen=True)
 class Settlement:
-    """What to publish, and what went wrong, once the buckets were attempted."""
+    """What to publish, what exists, and what went wrong, once the buckets were attempted."""
 
-    publications: tuple[RelationBucket, ...]  # the relation buckets that exist
+    publications: tuple[Publication, ...]  # those whose bucket exists
     failures: tuple[BucketFailure, ...]
+    buckets: tuple[str, ...]  # the names of the buckets that exist
 
 
 def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
@@ -463,15 +479,16 @@ def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
     for attempt in attempts:
         latest[attempt.request] = attempt.response
 
-    publications: list[RelationBucket] = []
+    existing: list[str] = []
     failures: list[BucketFailure] = list(plan.invalid)
     for request in plan.requests:
         verdict = judge_bucket(Attempt(request, latest[request]))
-        if not isinstance(verdict, BucketReady):
+        if isinstance(verdict, BucketReady):
+            existing.append(request.name)
+        else:
             failures.append(verdict)
-        elif isinstance(request, RelationBucket):
-            publications.append(request)
-    return Settlement(tuple(publications), tuple(failures))
+    publications = tuple(p for p in plan.publications if p.credentials.bucket in existing)
+    return Settlement(publications, tuple(failures), tuple(existing))
 
 
 def settle_unreachable(plan: BucketPlan, reason: str) -> Settlement:
@@ -479,6 +496,7 @@ def settle_unreachable(plan: BucketPlan, reason: str) -> Settlement:
     return Settlement(
         publications=(),
         failures=(*plan.invalid, *(Unreachable(request, reason) for request in plan.requests)),
+        buckets=(),
     )
 
 

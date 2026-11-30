@@ -80,11 +80,16 @@ def order(create_bucket, wait_for_s3, probe_s3):
     return calls
 
 
-def state(can_connect=True, leader=True, relations=(), **kwargs):
+CONFIG_BUCKET = "config-bucket"
+
+
+def state(can_connect=True, leader=True, relations=(), config_bucket=CONFIG_BUCKET, **kwargs):
+    """Return a state that has a `bucket` config option set, unless `config_bucket` is None."""
     return testing.State(
         containers=[container(can_connect)],
         leader=leader,
         relations=list(relations),
+        config={} if config_bucket is None else {"bucket": config_bucket},
         **kwargs,
     )
 
@@ -106,7 +111,7 @@ def created_buckets(create_bucket):
 def test_config_bucket_is_created_on_unrelated_events(ctx, create_bucket, event):
     out = ctx.run(getattr(ctx.on, event)(), state())
 
-    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert created_buckets(create_bucket) == [CONFIG_BUCKET]
     assert out.unit_status == ops.ActiveStatus()
 
 
@@ -123,14 +128,16 @@ def test_buckets_are_left_alone_by_events_that_cannot_change_them(
 def test_relation_data_is_published_when_the_relation_is_created(ctx):
     relation = s3_relation()
 
-    out = ctx.run(ctx.on.relation_created(relation), state(relations=[relation]))
+    out = ctx.run(
+        ctx.on.relation_created(relation), state(relations=[relation], config_bucket=None)
+    )
 
     data = out.get_relation(relation.id).local_app_data
     assert data["bucket"] == f"s3-credentials-{relation.id}"
 
 
 def test_config_bucket_name_follows_the_config_option(ctx, create_bucket):
-    ctx.run(ctx.on.config_changed(), state(config={"bucket": "my-bucket"}))
+    ctx.run(ctx.on.config_changed(), state(config_bucket="my-bucket"))
 
     assert created_buckets(create_bucket) == ["my-bucket"]
 
@@ -138,7 +145,7 @@ def test_config_bucket_name_follows_the_config_option(ctx, create_bucket):
 def test_relation_data_is_published_by_an_unrelated_event(ctx):
     relation = s3_relation()
 
-    out = ctx.run(ctx.on.update_status(), state(relations=[relation]))
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation], config_bucket=None))
 
     data = out.get_relation(relation.id).local_app_data
     assert data["bucket"] == f"s3-credentials-{relation.id}"
@@ -147,16 +154,93 @@ def test_relation_data_is_published_by_an_unrelated_event(ctx):
     assert data["endpoint"].startswith("http://") and data["endpoint"].endswith(":8333")
 
 
+def requesting_relation(bucket="mimir-data"):
+    return testing.Relation("s3-credentials", remote_app_data={"bucket": bucket})
+
+
+def test_the_bucket_a_requirer_asks_for_is_created_in_addition_and_published(ctx, create_bucket):
+    relation = requesting_relation()
+
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation], config_bucket=None))
+
+    assert created_buckets(create_bucket) == [f"s3-credentials-{relation.id}", "mimir-data"]
+    assert out.get_relation(relation.id).local_app_data["bucket"] == "mimir-data"
+
+
+def test_the_config_bucket_is_published_over_the_one_a_requirer_asks_for(ctx, create_bucket):
+    relation = requesting_relation()
+
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation]))
+
+    assert created_buckets(create_bucket) == [
+        CONFIG_BUCKET,
+        f"s3-credentials-{relation.id}",
+        "mimir-data",
+    ]
+    assert out.get_relation(relation.id).local_app_data["bucket"] == CONFIG_BUCKET
+
+
+def test_a_request_is_met_as_soon_as_the_requirer_makes_it(ctx, create_bucket):
+    relation = requesting_relation()
+
+    out = ctx.run(
+        ctx.on.relation_changed(relation), state(relations=[relation], config_bucket=None)
+    )
+
+    assert "mimir-data" in created_buckets(create_bucket)
+    assert out.get_relation(relation.id).local_app_data["bucket"] == "mimir-data"
+
+
+def test_the_bucket_a_relation_gets_follows_the_config_option(ctx):
+    relation = requesting_relation()
+
+    asked = ctx.run(ctx.on.update_status(), state(relations=[relation], config_bucket=None))
+    configured = ctx.run(
+        ctx.on.config_changed(), dataclasses.replace(asked, config={"bucket": CONFIG_BUCKET})
+    )
+    reset = ctx.run(ctx.on.config_changed(), dataclasses.replace(configured, config={}))
+
+    def published(out):
+        return out.get_relation(relation.id).local_app_data["bucket"]
+
+    assert published(asked) == "mimir-data"
+    assert published(configured) == CONFIG_BUCKET
+    assert published(reset) == "mimir-data"
+
+
+def test_an_invalid_requested_bucket_name_is_reported_not_sent(ctx, create_bucket):
+    relation = requesting_relation("My Bucket")
+
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation], config_bucket=None))
+
+    assert created_buckets(create_bucket) == [f"s3-credentials-{relation.id}"]
+    data = out.get_relation(relation.id).local_app_data
+    assert data["bucket"] == f"s3-credentials-{relation.id}"
+    assert isinstance(out.unit_status, ops.BlockedStatus)
+    assert out.unit_status.message.startswith("Invalid bucket name 'My Bucket'")
+
+
+@pytest.mark.parametrize("config_bucket", [None, ""])
+def test_without_a_config_bucket_nor_a_relation_there_is_nothing_to_create(
+    ctx, create_bucket, config_bucket
+):
+    out = ctx.run(ctx.on.update_status(), state(config_bucket=config_bucket))
+
+    create_bucket.assert_not_called()
+    assert out.unit_status == ops.ActiveStatus()
+
+
 def test_each_relation_gets_its_own_bucket(ctx, create_bucket):
     first, second = s3_relation(), s3_relation()
 
-    out = ctx.run(ctx.on.update_status(), state(relations=[first, second]))
+    out = ctx.run(
+        ctx.on.update_status(), state(relations=[first, second], config_bucket=None)
+    )
 
-    assert created_buckets(create_bucket) == [
-        "default-bucket",
-        f"s3-credentials-{first.id}",
-        f"s3-credentials-{second.id}",
-    ]
+    # The relations come in no particular order.
+    assert sorted(created_buckets(create_bucket)) == sorted(
+        [f"s3-credentials-{first.id}", f"s3-credentials-{second.id}"]
+    )
     assert out.get_relation(first.id).local_app_data["bucket"] == f"s3-credentials-{first.id}"
     assert out.get_relation(second.id).local_app_data["bucket"] == f"s3-credentials-{second.id}"
 
@@ -166,7 +250,7 @@ def test_departing_relation_gets_no_bucket_and_no_data(ctx, create_bucket):
 
     out = ctx.run(ctx.on.relation_broken(relation), state(relations=[relation]))
 
-    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert created_buckets(create_bucket) == [CONFIG_BUCKET]
     assert out.get_relation(relation.id).local_app_data == {}
 
 
@@ -175,7 +259,7 @@ def test_an_invalid_bucket_name_is_reported_not_sent(ctx, create_bucket):
 
     out = ctx.run(
         ctx.on.update_status(),
-        state(relations=[relation], config={"bucket": "my bucket"}),
+        state(relations=[relation], config_bucket="my bucket"),
     )
 
     assert created_buckets(create_bucket) == [f"s3-credentials-{relation.id}"]
@@ -209,7 +293,7 @@ def test_the_workload_is_left_alone_by_bucket_events(
     assert seaweedfs.layers == {}
     assert not (seaweedfs.get_filesystem(ctx) / "config/s3.json").exists()
     assert out.workload_version == ""
-    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert created_buckets(create_bucket) == [CONFIG_BUCKET]
     probe_s3.assert_called_once_with()  # one look, not a 30 s wait
     wait_for_s3.assert_not_called()
 
@@ -276,10 +360,10 @@ def test_a_pebble_check_change_creates_the_buckets(ctx, create_bucket, event):
 
     ctx.run(
         getattr(ctx.on, event)(seaweedfs, info=check),
-        testing.State(containers=[seaweedfs], leader=True),
+        testing.State(containers=[seaweedfs], leader=True, config={"bucket": CONFIG_BUCKET}),
     )
 
-    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert created_buckets(create_bucket) == [CONFIG_BUCKET]
 
 
 # --- Scaling is not supported --------------------------------------------------------------
@@ -434,35 +518,31 @@ def test_retry_stops_as_soon_as_the_endpoint_answers(ctx, create_bucket, sleep):
 
 def test_only_the_buckets_that_failed_are_retried_and_reported(ctx, create_bucket):
     ok, broken = s3_relation(), s3_relation()
-    broken_name = f"s3-credentials-{broken.id}"
+    ok_name, broken_name = f"s3-credentials-{ok.id}", f"s3-credentials-{broken.id}"
 
     def create(name):
         return core.NoReply("timed out") if name == broken_name else OK
 
     create_bucket.side_effect = create
 
-    out = ctx.run(ctx.on.update_status(), state(relations=[ok, broken]))
+    out = ctx.run(ctx.on.update_status(), state(relations=[ok, broken], config_bucket=None))
 
-    assert created_buckets(create_bucket) == [
-        "default-bucket",
-        f"s3-credentials-{ok.id}",
-        broken_name,
-        broken_name,
-        broken_name,
-        broken_name,
-    ]
-    assert out.get_relation(ok.id).local_app_data["bucket"] == f"s3-credentials-{ok.id}"
+    created = created_buckets(create_bucket)
+    # The relations come in no particular order, but the failed one is the only one retried.
+    assert sorted(created[:2]) == sorted([ok_name, broken_name])
+    assert created[2:] == [broken_name] * 3
+    assert out.get_relation(ok.id).local_app_data["bucket"] == ok_name
     assert out.get_relation(broken.id).local_app_data == {}
     assert out.unit_status == ops.WaitingStatus("S3 endpoint unreachable: timed out")
 
 
 def test_a_bucket_that_heals_on_retry_is_published(ctx, create_bucket):
     relation = s3_relation()
-    create_bucket.side_effect = [OK, REFUSED, OK]
+    create_bucket.side_effect = [REFUSED, OK]
 
-    out = ctx.run(ctx.on.update_status(), state(relations=[relation]))
+    out = ctx.run(ctx.on.update_status(), state(relations=[relation], config_bucket=None))
 
-    assert created_buckets(create_bucket)[1:] == [f"s3-credentials-{relation.id}"] * 2
+    assert created_buckets(create_bucket) == [f"s3-credentials-{relation.id}"] * 2
     data = out.get_relation(relation.id).local_app_data
     assert data["bucket"] == f"s3-credentials-{relation.id}"
     assert out.unit_status == ops.ActiveStatus()
@@ -474,7 +554,8 @@ def test_server_error_is_retried_and_waited_for(ctx, create_bucket):
     out = ctx.run(ctx.on.update_status(), state())
 
     assert len(create_bucket.call_args_list) == 4
-    assert out.unit_status == ops.WaitingStatus("Cannot create bucket 'default-bucket': HTTP 503")
+    message = f"Cannot create bucket '{CONFIG_BUCKET}': HTTP 503"
+    assert out.unit_status == ops.WaitingStatus(message)
 
 
 def test_refusal_is_not_retried_and_needs_an_admin(ctx, create_bucket, sleep):
@@ -484,7 +565,8 @@ def test_refusal_is_not_retried_and_needs_an_admin(ctx, create_bucket, sleep):
 
     assert len(create_bucket.call_args_list) == 1
     sleep.assert_not_called()
-    assert out.unit_status == ops.BlockedStatus("Cannot create bucket 'default-bucket': HTTP 403")
+    message = f"Cannot create bucket '{CONFIG_BUCKET}': HTTP 403"
+    assert out.unit_status == ops.BlockedStatus(message)
 
 
 # --- pebble-ready --------------------------------------------------------------------------
@@ -535,7 +617,9 @@ def test_buckets_are_created_after_the_workload_serves_on_workload_events(ctx, o
 def test_pebble_ready_publishes_relation_data(ctx):
     relation = s3_relation()
 
-    out = ctx.run(ctx.on.pebble_ready(container()), state(relations=[relation]))
+    out = ctx.run(
+        ctx.on.pebble_ready(container()), state(relations=[relation], config_bucket=None)
+    )
 
     data = out.get_relation(relation.id).local_app_data
     assert data["bucket"] == f"s3-credentials-{relation.id}"
@@ -588,7 +672,7 @@ def test_an_invalid_bucket_name_is_still_reported_when_the_endpoint_never_came_u
 ):
     probe_s3.return_value = REFUSED
 
-    out = ctx.run(ctx.on.update_status(), state(config={"bucket": "not valid!"}))
+    out = ctx.run(ctx.on.update_status(), state(config_bucket="not valid!"))
 
     assert isinstance(out.unit_status, ops.BlockedStatus)
 
@@ -630,7 +714,7 @@ def test_workload_version_failures_do_not_stop_the_reconcile(ctx, create_bucket,
 
     assert out.workload_version == ""
     assert "seaweedfs" in out.get_container("seaweedfs").layers
-    assert created_buckets(create_bucket) == ["default-bucket"]
+    assert created_buckets(create_bucket) == [CONFIG_BUCKET]
     assert out.unit_status == ops.ActiveStatus()
 
 
@@ -700,12 +784,12 @@ def test_reconcile_action_rebuilds_the_workload_and_the_buckets(ctx):
 
 
 def test_the_reconcile_action_reports_the_buckets_it_left_in_place(ctx):
-    relation = s3_relation()
+    relation = requesting_relation()
 
     ctx.run(ctx.on.action("reconcile"), state(relations=[relation]))
 
     assert ctx.action_results == {
-        "buckets": f"default-bucket, s3-credentials-{relation.id}"
+        "buckets": f"{CONFIG_BUCKET}, s3-credentials-{relation.id}, mimir-data"
     }
 
 

@@ -19,6 +19,7 @@ from time import sleep
 from typing import assert_never
 
 import ops
+from charms.data_platform_libs.v0.s3 import S3Provider
 from cosl.reconciler import all_events, observe_events
 
 import core
@@ -40,6 +41,8 @@ class SeaweedfsK8S(ops.CharmBase):
         # What this hook came to; read by `_update_unit_status`. Until a reconcile has attempted
         # something, nothing new is known, so the status is left as it was.
         self._outcome: core.HookOutcome = core.NotAssessed()
+        # Writes the relation data, so that its keys are the interface's, not ours.
+        self._s3 = S3Provider(self, core.RELATION_NAME)
         observe_events(self, OBSERVED_EVENTS, self.dispatcher)
 
     # Dispatch
@@ -71,6 +74,7 @@ class SeaweedfsK8S(ops.CharmBase):
                     | "seaweedfs-pebble-check-failed"
                     | "seaweedfs-pebble-check-recovered"
                     | "s3-credentials-relation-created"
+                    | "s3-credentials-relation-changed"
                     | "s3-credentials-relation-broken"
                 )
             ):
@@ -129,10 +133,7 @@ class SeaweedfsK8S(ops.CharmBase):
     def _existing_buckets(self) -> list[str]:
         """Return the names of the buckets the reconcile left in place."""
         assert isinstance(self._outcome, core.Settlement)  # a healthy reconcile has settled
-        return [
-            str(self.model.config["bucket"]),
-            *(bucket.name for bucket in self._outcome.publications),
-        ]
+        return list(self._outcome.buckets)
 
     # Fetch
 
@@ -165,21 +166,30 @@ class SeaweedfsK8S(ops.CharmBase):
             return core.UnknownVersion()
         return core.parse_workload_version(output)
 
-    def _fetch_bucket_facts(self, relations: dict[int, ops.Relation]) -> core.BucketFacts:
+    def _fetch_bucket_facts(self, relations: list[ops.Relation]) -> core.BucketFacts:
         # Looking up the host name takes a while; do it only if there is a relation to tell it to.
         host = socket.getfqdn() if relations else ""
+        # An option that was set to an empty string is as good as not set.
+        config_bucket = self.model.config.get("bucket")
         return core.BucketFacts(
-            config_bucket=str(self.model.config["bucket"]),
+            config_bucket=str(config_bucket) if config_bucket else None,
             endpoint_host=host,
             relations=tuple(
                 core.RelationFact(
                     id=relation.id,
                     name=relation.name,
                     active=relation.active,
+                    requested_bucket=self._fetch_requested_bucket(relation),
                 )
-                for relation in relations.values()
+                for relation in relations
             ),
         )
+
+    def _fetch_requested_bucket(self, relation: ops.Relation) -> str:
+        # Of a relation that is going away, the data of the other side may already be gone.
+        if not relation.active or relation.app is None:
+            return ""
+        return relation.data[relation.app].get("bucket", "")
 
     def _unit_state(self) -> core.UnitState:
         return core.unit_state(self._unit_facts, self._outcome)
@@ -232,9 +242,7 @@ class SeaweedfsK8S(ops.CharmBase):
         If S3 did not answer after the replan, nothing is attempted: every request would only
         burn its timeout and its retries.
         """
-        relations = {
-            relation.id: relation for relation in self.model.relations[core.RELATION_NAME]
-        }
+        relations = self.model.relations[core.RELATION_NAME]
         plan = core.plan_buckets(self._fetch_bucket_facts(relations))
 
         match answer:
@@ -245,11 +253,19 @@ class SeaweedfsK8S(ops.CharmBase):
             case other:
                 assert_never(other)
 
-        for bucket in settlement.publications:
-            relations[bucket.relation_id].data[self.app].update(bucket.credentials.to_databag())
+        for publication in settlement.publications:
+            self._publish(publication)
         if settlement.failures:
             logger.warning("Bucket failures: %s", core.summarize(settlement.failures))
         return settlement
+
+    def _publish(self, publication: core.Publication):
+        """Write the relation data of a bucket that exists."""
+        relation_id, credentials = publication.relation_id, publication.credentials
+        self._s3.set_bucket(relation_id, credentials.bucket)
+        self._s3.set_endpoint(relation_id, credentials.endpoint)
+        self._s3.set_access_key(relation_id, credentials.access_key)
+        self._s3.set_secret_key(relation_id, credentials.secret_key)
 
     def _create_buckets(self, plan: core.BucketPlan) -> core.Settlement:
         """Attempt the buckets, retrying as the core says."""
