@@ -531,15 +531,31 @@ def test_the_header_and_the_prompts_are_stripped_from_the_output_of_one_command(
 
 
 def test_the_outputs_of_several_commands_do_not_run_together():
-    output = shell_output(
-        "fs.cat /a\ns3.bucket.list", '> {"a": 1}> default-bucket\tsize:0\n> '
-    )
+    output = shell_output("fs.cat /a\ns3.bucket.list", '> {"a": 1}> default-bucket size:0\n> ')
 
-    assert output == '{"a": 1}\ndefault-bucket\tsize:0'
+    assert output == '{"a": 1}\ndefault-bucket size:0'
 
 
 def test_a_command_that_printed_nothing_leaves_nothing():
     assert shell_output("bogus\nfs.ls /buckets", "> > default-bucket\n> ") == "default-bucket"
+
+
+def test_tabs_and_trailing_spaces_are_dropped_so_that_juju_prints_lines():
+    output = shell_output(
+        "s3.bucket.list",
+        "> default-bucket\tsize:0\tchunk:0 \n  s3-credentials-2\tsize:208\tchunk:1\t\n> ",
+    )
+
+    first, second = output.splitlines()
+    assert first.split() == ["default-bucket", "size:0", "chunk:0"]
+    assert second.split() == ["s3-credentials-2", "size:208", "chunk:1"]
+    assert "\t" not in output
+    assert first == first.rstrip() and second == second.rstrip()
+    assert second.startswith("  s3-credentials-2")
+
+
+def test_the_indentation_of_the_first_line_is_kept():
+    assert shell_output("s3.bucket.list", ">   default-bucket\n> ") == "  default-bucket"
 
 
 def test_the_output_of_a_single_command_is_kept_whole_even_if_it_contains_a_prompt():

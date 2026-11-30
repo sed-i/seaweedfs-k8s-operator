@@ -761,11 +761,11 @@ def test_the_shell_action_types_the_commands_into_weed_shell_and_returns_what_it
         ctx,
         "fs.tree /buckets\n\nfs.du /buckets",
         stdout="master: localhost:9333 filer: localhost:8888\n"
-        "> buckets\n└──default-bucket\n> block:   1\tlogical size:        92\t/buckets\n> ",
+        "> buckets\n└──default-bucket\n> block:   1 logical size: 92 /buckets\n> ",
     )
 
     assert ctx.action_results == {
-        "output": "buckets\n└──default-bucket\nblock:   1\tlogical size:        92\t/buckets"
+        "output": "buckets\n└──default-bucket\nblock:   1 logical size: 92 /buckets"
     }
     [session] = ctx.exec_history["seaweedfs"]
     assert session.command == list(WEED_SHELL)

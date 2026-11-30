@@ -102,7 +102,8 @@ actions:
       and return what they print, e.g. `fs.tree /buckets` or `s3.bucket.list`. Run `help` for
       the list of commands. Several commands, one per line, run in a single session, so that
       `lock` holds for the commands after it. The results are `output`, what the commands
-      print, and `messages`, what they say on stderr (errors, mostly), if anything.
+      print, and `messages`, what they say on stderr (errors, mostly), if anything. Tabs are
+      expanded to spaces and trailing spaces dropped, so that `juju run` prints lines.
     params:
       command:
         type: string

@@ -42,80 +42,14 @@ valid S3 bucket name (3-63 lowercase letters, digits, hyphens or dots, starting 
 letter or digit); an invalid name puts the unit in blocked status.
 
 ## Usage example
-Here's a sample bundle
+A sample bundle, which relates mimir to swfs, is in
+[tests/integration/bundle.yaml](tests/integration/bundle.yaml). The integration tests deploy it,
+with the charm packed from this repo in place of swfs from Charmhub.
 
 ```mermaid
 graph LR
 mc ---|s3:s3-credentials| swfs
 mw ---|mimir-cluster| mc
-tw ---|tempo-cluster| tc
-tc ---|s3:s3-credentials| swfs
-```
-
-```yaml
-bundle: kubernetes
-applications:
-  mc:
-    charm: mimir-coordinator-k8s
-    channel: 1/edge
-    revision: 43
-    base: ubuntu@22.04/stable
-    resources:
-      nginx-image: 14
-      nginx-prometheus-exporter-image: 4
-    scale: 1
-    constraints: arch=amd64
-  mw:
-    charm: mimir-worker-k8s
-    channel: 1/edge
-    revision: 50
-    base: ubuntu@22.04/stable
-    resources:
-      mimir-image: 16
-    scale: 1
-    options:
-      role-all: true
-    constraints: arch=amd64
-    trust: true
-  swfs:
-    charm: seaweedfs-k8s
-    channel: edge
-    revision: 5
-    base: ubuntu@24.04/stable
-    scale: 1
-    constraints: arch=amd64
-  tc:
-    charm: tempo-coordinator-k8s
-    channel: 1/edge
-    revision: 79
-    base: ubuntu@22.04/stable
-    resources:
-      nginx-image: 7
-      nginx-prometheus-exporter-image: 4
-    scale: 1
-    constraints: arch=amd64
-    trust: true
-  tw:
-    charm: tempo-worker-k8s
-    channel: 1/edge
-    revision: 59
-    base: ubuntu@22.04/stable
-    resources:
-      tempo-image: 6
-    scale: 1
-    options:
-      role-all: true
-    constraints: arch=amd64
-    trust: true
-relations:
-- - mc:s3
-  - swfs:s3-credentials
-- - mw:mimir-cluster
-  - mc:mimir-cluster
-- - tw:tempo-cluster
-  - tc:tempo-cluster
-- - tc:s3
-  - swfs:s3-credentials
 ```
 
 ## Manual testing
@@ -194,9 +128,10 @@ Notes:
   stderr, if anything. That is where the errors are: `weed shell` exits successfully even for
   `command=bogus`, so the action does not fail, and `messages` says `unknown command: bogus`.
   Other commands say what they did there, e.g. `created bucket x` for `s3.bucket.create -name x`.
-- Juju prints `output` as one quoted string if it contains tabs, as `s3.bucket.list` and `fs.du`
-  do. For plain text:
-  `juju run swfs/0 shell command="fs.du /buckets" --format json 2>/dev/null | jq -r '."swfs/0".results.output'`.
+- Tabs are expanded to spaces and trailing spaces are dropped from what `weed shell` prints, so
+  that `juju run` shows the output as lines. Without that, `juju run` prints a string with tabs
+  or trailing spaces as one quoted line, with literal `\n` for the newlines. As a result,
+  `fs.cat` does not show a file byte for byte.
 - Several commands, one per line, run in a single `weed shell` session. `juju run` reads
   `key=value` as YAML, in which a newline in a plain value turns into a space, so quote the value:
   `juju run swfs/0 shell command='"lock\ns3.bucket.list\nunlock"'`. A session is what makes `lock`

@@ -14,7 +14,7 @@ dev = [
   "ruff",
   "codespell",
   "pytest",
-  "pytest-operator",
+  "jubilant",
   "coverage[toml]",
   "ops[testing]",
   "ty",

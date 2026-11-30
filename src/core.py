@@ -731,7 +731,10 @@ class ShellReport:
 
 def report_shell(request: ShellRequest, ran: ShellRan) -> ShellReport:
     """Strip what `weed shell` prints around the commands' own output."""
-    return ShellReport(_shell_output(ran.stdout, request.commands), _shell_messages(ran.stderr))
+    return ShellReport(
+        _printable(_shell_output(ran.stdout, request.commands)),
+        _printable(_shell_messages(ran.stderr)),
+    )
 
 
 def _shell_output(stdout: str, commands: int) -> str:
@@ -743,11 +746,23 @@ def _shell_output(stdout: str, commands: int) -> str:
     # prompt of its own and the prompts cannot be told apart: keep the output as it is.
     outputs = body.split(_SHELL_PROMPT)
     if len(outputs) != commands:
-        return body.strip()
+        return body
     # What a command printed may not end in a newline: keep it from running into the next one.
-    return "".join(o if not o or o.endswith("\n") else f"{o}\n" for o in outputs).strip()
+    return "".join(o if not o or o.endswith("\n") else f"{o}\n" for o in outputs)
 
 
 def _shell_messages(stderr: str) -> str:
     lines = (line.lstrip(".").rstrip() for line in stderr.splitlines())
     return "\n".join(line for line in lines if line and not _SHELL_LOG_LINE.match(line))
+
+
+def _printable(text: str) -> str:
+    """Return the text so that `juju run` prints it as lines, not as one quoted string.
+
+    Juju quotes a string that has a tab in it, or a space at the end of a line, and then shows
+    its newlines as a backslash and an n. Neither tab nor trailing space carries meaning in what
+    `weed shell` prints, but both are common in it. The indentation of the first line stays: it
+    is part of the layout.
+    """
+    lines = (line.expandtabs().rstrip() for line in text.splitlines())
+    return "\n".join(lines).strip("\n")
