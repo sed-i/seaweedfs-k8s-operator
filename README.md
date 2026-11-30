@@ -18,6 +18,8 @@ Things to know before relying on it:
 - The data lives on the `data` storage of the unit, which is 1 GiB unless you ask for more when
   deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
+What the charm does for an admin and for the related charms is written down as scenarios, which the unit tests run, in [tests/unit/charm/features/requirements.feature](tests/unit/charm/features/requirements.feature).
+
 ## Compared to s3-integrator
 ### Relation data
 This charm writes the relation data with the `s3` charm library (`charms.data_platform_libs.v0.s3`),
