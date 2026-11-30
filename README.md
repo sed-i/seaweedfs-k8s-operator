@@ -40,14 +40,9 @@ because:
 2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
    app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
 
-The leader unit creates the buckets that do not exist yet: the one of the config option, if set; the
-one that each requirer asks for; and, in addition, `s3-credentials-<relation id>` for each relation,
-which is a name to count on. The config option is not set by default.
-
-A bucket name must be a valid S3 bucket name (3-63 lowercase letters, digits, hyphens or dots,
-starting and ending with a letter or digit). An invalid name, from the config option or from a
-requirer, puts the unit in blocked status. The relation then gets the next valid bucket in the
-order above: the one it asked for, or the one named after it.
+The rules for choosing, creating and validating bucket names (what the leader unit creates, what an
+invalid name does) are in the description of the `bucket` config option, in
+[charmcraft.yaml](charmcraft.yaml) or with `juju config swfs`.
 
 ## Usage example
 A sample bundle, which relates mimir to swfs, is in

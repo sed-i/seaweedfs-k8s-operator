@@ -24,45 +24,15 @@ summary: A stand-in for s3-integrator + (micro)ceph for testing purposes.
 # (Required)
 description: |
   ## Purpose
-  This charm is intended to use as a stand-in for s3-integrator + (micro)ceph for testing purposes.
+  This charm is intended to be used as a stand-in for s3-integrator + (micro)ceph for testing purposes.
   When testing charms, instead of deploying (micro)ceph, s3-integrator, setting config options and
   running the sync-credentials action, this charm mimics the s3 relation interface and provides an
   s3 endpoint.
 
   ## Compared to s3-integrator
-  ### Relation data
-  This charm writes the relation data with the `s3` charm library (`charms.data_platform_libs.v0.s3`),
-  but without waiting for the requirer to ask for a bucket, and without the library's event observers.
-  For a related charm, relation data may look like this:
-
-  ```yaml
-    - relation-id: 7
-      endpoint: s3
-      related-endpoint: s3-credentials
-      application-data:
-        access-key: placeholder
-        bucket: relation-7
-        endpoint: http://swfs-0.swfs-endpoints.welcome-k8s.svc.cluster.local:8333
-        secret-key: placeholder
-  ```
-
-  Here the requirer asked for the bucket `relation-7`, as mimir does, and that is the one it got.
-  If it asks for none, it gets `s3-credentials-<relation id>`. No config options needed.
-
-  ### Bucket name
-  In the past there has been some confusion about who decides on the bucket name - the requesting charm
-  (e.g. mimir, loki, tempo), or the s3-integrator charm. It seems like everyone agrees now that it's the
-  s3-integrator where the bucket name should be set (via config option).
-
-  In this charm, the same principle holds: if the `bucket` config option is set, every relation gets that
-  bucket, whatever the requirer asks for. Unlike with s3-integrator, setting it is not needed, because:
-  1. For testing purposes, we don't care that the bucket name is not fixed.
-  2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
-     app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
-
-  The leader unit creates the buckets that do not exist yet: the one of the config option, if set; the one
-  that each requirer asks for; and, in addition, `s3-credentials-<relation id>` for each relation, which is
-  a name to count on.
+  The relation data this charm writes, and who decides on the bucket name, are described in the
+  [README](https://github.com/sed-i/seaweedfs-k8s-operator#compared-to-s3-integrator). The rules
+  for bucket names are in the description of the `bucket` config option.
 
 # (Required for 'charm' type)
 platforms:
@@ -99,8 +69,9 @@ config:
         `s3-credentials-<relation id>`.
 
         The leader unit creates the bucket if it does not exist. It also creates the buckets the
-        requirers ask for, and `s3-credentials-<relation id>` for each relation. Changing this
-        option creates the new bucket; it does not delete or rename the old one.
+        requirers ask for, and `s3-credentials-<relation id>` for each relation, which is a name
+        to count on. Changing this option creates the new bucket; it does not delete or rename
+        the old one.
 
         The name must be a valid S3 bucket name: 3-63 lowercase letters, digits, hyphens or
         dots, starting and ending with a letter or digit. An invalid name puts the unit in
