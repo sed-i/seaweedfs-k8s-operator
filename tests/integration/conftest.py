@@ -6,6 +6,7 @@ import pathlib
 
 import jubilant
 import pytest
+import yaml
 
 ROOT = pathlib.Path(__file__).parents[2]
 
@@ -29,3 +30,10 @@ def charm() -> pathlib.Path:
     if len(packed) != 1:
         pytest.fail(f"Pack the charm, or set CHARM_PATH: found {len(packed)} in {ROOT}")
     return packed[0]
+
+
+@pytest.fixture(scope="session")
+def image() -> str:
+    """Return the workload image the charm is meant for: the upstream source of its resource."""
+    charmcraft = yaml.safe_load((ROOT / "charmcraft.yaml").read_text())
+    return charmcraft["resources"]["seaweedfs-image"]["upstream-source"]

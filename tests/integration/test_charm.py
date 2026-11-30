@@ -10,18 +10,15 @@
 
 import pathlib
 import re
-import time
-from collections.abc import Callable
 
 import jubilant
 import pytest
 import yaml
+from helpers import bucket_names, shell, wait_until
 
 HERE = pathlib.Path(__file__).parent
 BUNDLE = HERE / "bundle.yaml"
-CHARMCRAFT = yaml.safe_load((HERE.parents[1] / "charmcraft.yaml").read_text())
 
-IMAGE = CHARMCRAFT["resources"]["seaweedfs-image"]["upstream-source"]
 RELATION = "s3-credentials"
 CONFIG_BUCKET = "config-bucket"
 # Mimir writes it in the bucket that it was given, and only once it works against it.
@@ -29,7 +26,12 @@ MIMIR_DATA = "mimir_cluster_seed.json"
 
 
 @pytest.fixture(scope="module")
-def deployed(juju: jubilant.Juju, charm: pathlib.Path, tmp_path_factory: pytest.TempPathFactory):
+def deployed(
+    juju: jubilant.Juju,
+    charm: pathlib.Path,
+    image: str,
+    tmp_path_factory: pytest.TempPathFactory,
+):
     """Deploy the bundle, with the packed charm as swfs, and wait until everything is active."""
     bundle = yaml.safe_load(BUNDLE.read_text())
     swfs = bundle["applications"]["swfs"]
@@ -37,7 +39,7 @@ def deployed(juju: jubilant.Juju, charm: pathlib.Path, tmp_path_factory: pytest.
     swfs.pop("channel")
     swfs.pop("revision", None)
     swfs["charm"] = str(charm)
-    swfs["resources"] = {"seaweedfs-image": IMAGE}
+    swfs["resources"] = {"seaweedfs-image": image}
 
     path = tmp_path_factory.mktemp("bundle") / "bundle.yaml"
     path.write_text(yaml.safe_dump(bundle))
@@ -45,27 +47,9 @@ def deployed(juju: jubilant.Juju, charm: pathlib.Path, tmp_path_factory: pytest.
     juju.wait(jubilant.all_active, error=jubilant.any_error)
 
 
-def shell(juju: jubilant.Juju, command: str) -> str:
-    """Run a `weed shell` command with the charm's action, and return what it printed."""
-    return juju.run("swfs/0", "shell", {"command": command}).results["output"]
-
-
-def bucket_names(juju: jubilant.Juju) -> list[str]:
-    """Return the names of the buckets that seaweedfs has."""
-    return [line.split()[0] for line in shell(juju, "s3.bucket.list").splitlines()]
-
-
 def holds_mimir_data(juju: jubilant.Juju, bucket: str) -> bool:
     """Tell whether mimir has stored its data in the bucket."""
     return MIMIR_DATA in shell(juju, f"fs.tree /buckets/{bucket}")
-
-
-def wait_until(condition: Callable[[], bool], what: str, timeout: float = 300):
-    """Wait until the condition holds: it settles some time after the units are active."""
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, f"Gave up waiting for {what}"
-        time.sleep(3)
 
 
 def bucket_asked_for_by_mimir(juju: jubilant.Juju) -> str:

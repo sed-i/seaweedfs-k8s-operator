@@ -22,6 +22,7 @@ from typing import assert_never
 import ops
 from charms.data_platform_libs.v0.s3 import S3Provider
 from cosl.reconciler import all_events, observe_events
+from ops.jujucontext import JujuContext
 
 import core
 from utils import create_bucket, probe_s3, wait_for_s3
@@ -66,25 +67,25 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def dispatcher(self, event: ops.EventBase):
         """Decide what to do for any Juju event, by the name of the hook (or action) being run."""
-        context = ops.jujucontext.JujuContext.from_environ()
+        context = JujuContext.from_environ()
         match context:
-            case ops.jujucontext.JujuContext(action_name="reconcile"):
+            case JujuContext(action_name="reconcile"):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_reconcile_action(event)
-            case ops.jujucontext.JujuContext(action_name="shell"):
+            case JujuContext(action_name="shell"):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_shell_action(event)
             # The workload (config file, pebble layer, service) is restored only when it may be
             # gone or out of date: the container restarted, a new leader, a new charm revision.
             # On every other hook it is left as it is, so that what an admin does to it by hand
             # while troubleshooting is not reverted at the next `update-status`.
-            case ops.jujucontext.JujuContext(
+            case JujuContext(
                 hook_name="leader-elected" | "upgrade-charm" | "seaweedfs-pebble-ready"
             ):
                 self._reconcile(core.ReconcileAll())
             # The buckets and relation data are cheap and idempotent: reconcile them on the
             # events that may change what they should be, and periodically.
-            case ops.jujucontext.JujuContext(
+            case JujuContext(
                 hook_name=(
                     "update-status"
                     | "config-changed"
@@ -174,9 +175,7 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _fetch_workload_version(self) -> core.WorkloadVersion:
         try:
-            output, _ = self._container.exec(
-                [core.WEED_PATH, "version"], timeout=30
-            ).wait_output()
+            output, _ = self._container.exec([core.WEED_PATH, "version"], timeout=30).wait_output()
         except ops.pebble.Error as e:
             # The version is only a label: do not let it stop the reconcile.
             logger.warning("Cannot read the workload version: %s", e)

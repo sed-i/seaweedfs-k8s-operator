@@ -3,10 +3,20 @@
 
 
 ## Purpose
-This charm is intended to be used as a stand-in for s3-integrator + (micro)ceph for testing purposes.
-When testing charms, instead of deploying (micro)ceph, s3-integrator, setting config options and
-running the sync-credentials action, this charm mimics the s3 relation interface and provides an
-s3 endpoint.
+SeaweedFS-based S3 storage for home labs. Deploy it, relate it to any charm that needs an S3
+bucket (mimir, loki, tempo, ...), and it creates the bucket and hands the endpoint and credentials
+over the `s3` relation interface. There is no (micro)ceph to deploy, no s3-integrator to configure
+and no `sync-credentials` action to run.
+
+Things to know before relying on it:
+- One unit only: with more than one planned unit, every unit is blocked.
+- The credentials do not protect the data. The S3 endpoint (port 8333, plain HTTP) lets anyone who
+  can reach it list, read, write and delete every bucket without credentials: the `anonymous`
+  identity of its S3 config may do everything, and the charm itself creates the buckets that way.
+  A request that carries credentials is checked, so a wrong key is refused while none is accepted.
+  Every requirer gets the same pair, `placeholder`. Keep the unit on a network you trust.
+- The data lives on the `data` storage of the unit, which is 1 GiB unless you ask for more when
+  deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
 ## Compared to s3-integrator
 ### Relation data
@@ -36,7 +46,7 @@ s3-integrator where the bucket name should be set (via config option).
 In this charm, the same principle holds: if the `bucket` config option is set, every relation gets
 that bucket, whatever the requirer asks for. Unlike with s3-integrator, setting it is not needed,
 because:
-1. For testing purposes, we don't care that the bucket name is not fixed.
+1. We don't care that the bucket name is not fixed: what the requirer asks for will do.
 2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
    app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
 

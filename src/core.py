@@ -23,6 +23,14 @@ WEED_PATH = "/usr/bin/weed"
 MASTER_PORT = 9333
 FILER_PORT = 8888
 
+# Each bucket is a collection of its own, and a collection needs a volume before its first write.
+# With `-volume.max=0`, weed 4 counts how many volumes of `-master.volumeSizeLimitMB` fit in the
+# free space of the disk: on a 1 GiB storage that is one volume, and the second bucket cannot be
+# written to ("We encountered an internal error"). Weed 3 left room to grow. Volumes are not
+# preallocated, so a count that the disk will never reach costs nothing: the storage is what
+# limits the data, as weed marks the volumes read-only when the disk is nearly full.
+MAX_VOLUME_COUNT = 10000
+
 # Bucket creation is retried this many times after the first attempt, pausing in between.
 BUCKET_RETRIES = 3
 BUCKET_RETRY_DELAY = 1.0  # seconds
@@ -166,7 +174,7 @@ def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
                     "-ip.bind=0.0.0.0 "
                     "-master.electionTimeout 1s "
                     "-master.volumeSizeLimitMB=1024 "
-                    "-volume.max=0"
+                    f"-volume.max={MAX_VOLUME_COUNT}"
                 ),
                 "startup": "enabled",
                 "environment": {

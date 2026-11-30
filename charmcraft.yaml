@@ -19,15 +19,26 @@ links:
   issues: https://github.com/sed-i/seaweedfs-k8s-operator/issues
 
 # (Required)
-summary: A stand-in for s3-integrator + (micro)ceph for testing purposes.
+summary: SeaweedFS-based S3 storage for home labs.
 
 # (Required)
 description: |
   ## Purpose
-  This charm is intended to be used as a stand-in for s3-integrator + (micro)ceph for testing purposes.
-  When testing charms, instead of deploying (micro)ceph, s3-integrator, setting config options and
-  running the sync-credentials action, this charm mimics the s3 relation interface and provides an
-  s3 endpoint.
+  SeaweedFS-based S3 storage for home labs. Deploy it, relate it to any charm that needs an S3
+  bucket (mimir, loki, tempo, ...), and it creates the bucket and hands the endpoint and
+  credentials over the `s3` relation interface. There is no (micro)ceph to deploy, no
+  s3-integrator to configure and no `sync-credentials` action to run.
+
+  Things to know before relying on it:
+  - One unit only: with more than one planned unit, every unit is blocked.
+  - The credentials do not protect the data. The S3 endpoint (port 8333, plain HTTP) lets anyone
+    who can reach it list, read, write and delete every bucket without credentials: the
+    `anonymous` identity of its S3 config may do everything, and the charm itself creates the
+    buckets that way. A request that carries credentials is checked, so a wrong key is refused
+    while none is accepted. Every requirer gets the same pair, `placeholder`. Keep the unit on a
+    network you trust.
+  - The data lives on the `data` storage of the unit, which is 1 GiB unless you ask for more when
+    deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
   ## Compared to s3-integrator
   The relation data this charm writes, and who decides on the bucket name, are described in the
@@ -125,7 +136,7 @@ resources:
     # The upstream-source field is ignored by Juju. It is included here as a reference
     # so the integration testing suite knows which image to deploy during testing. This field
     # is also used by the 'canonical/charming-actions' Github action for automated releasing.
-    upstream-source: chrislusf/seaweedfs:3.97
+    upstream-source: chrislusf/seaweedfs:4.56
 
 provides:
   s3-credentials:
