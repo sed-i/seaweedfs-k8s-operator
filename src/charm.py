@@ -8,8 +8,9 @@ This module is the imperative shell: it fetches facts from the outside world (Ju
 S3 endpoint, the environment), hands them to the functional core in `core.py`, and applies what
 comes back. Decisions live in the core; keep them out of here.
 
-Scaling is not supported: with more than one planned unit every unit is blocked and idle, and
-with one, only the leader does anything (see `core.gate`).
+Every unit runs the workload; the master runs on pod 0 (see `core.Topology`). Only the leader
+reconciles the buckets and the relation data. A unit that is removed moves its volumes to the
+units that stay first (see `core.plan_departure`).
 """
 
 import logging
@@ -17,7 +18,7 @@ import os
 import socket
 from functools import cached_property
 from time import sleep
-from typing import assert_never
+from typing import NoReturn, assert_never
 
 import ops
 from charms.data_platform_libs.v0.s3 import S3Provider
@@ -31,6 +32,13 @@ logger = logging.getLogger(__name__)
 
 # Every event that Juju can send to the charm: all the hook events, and the actions.
 OBSERVED_EVENTS = {*all_events, ops.ActionEvent}
+
+
+class EvacuationError(Exception):
+    """The volumes of a unit that is removed could not be moved.
+
+    The hook fails, so that Juju keeps the unit and its storage, and retries.
+    """
 
 
 class _S3Publisher(S3Provider):
@@ -76,11 +84,18 @@ class SeaweedfsK8S(ops.CharmBase):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_shell_action(event)
             # The workload (config file, pebble layer, service) is restored only when it may be
-            # gone or out of date: the container restarted, a new leader, a new charm revision.
-            # On every other hook it is left as it is, so that what an admin does to it by hand
-            # while troubleshooting is not reverted at the next `update-status`.
+            # gone or out of date: the container restarted, a new leader, a new charm revision,
+            # or a config change (`copies` is in the layer of the master). On every other hook it
+            # is left as it is, so that what an admin does to it by hand while troubleshooting is
+            # not reverted at the next `update-status`. A layer that did not change restarts
+            # nothing.
             case JujuContext(
-                hook_name="leader-elected" | "upgrade-charm" | "seaweedfs-pebble-ready"
+                hook_name=(
+                    "leader-elected"
+                    | "upgrade-charm"
+                    | "config-changed"
+                    | "seaweedfs-pebble-ready"
+                )
             ):
                 self._reconcile(core.ReconcileAll())
             # The buckets and relation data are cheap and idempotent: reconcile them on the
@@ -88,7 +103,6 @@ class SeaweedfsK8S(ops.CharmBase):
             case JujuContext(
                 hook_name=(
                     "update-status"
-                    | "config-changed"
                     | "seaweedfs-pebble-check-failed"
                     | "seaweedfs-pebble-check-recovered"
                     | "s3-credentials-relation-created"
@@ -97,6 +111,10 @@ class SeaweedfsK8S(ops.CharmBase):
                 )
             ):
                 self._reconcile(core.ReconcileBuckets())
+            # The unit is removed with its storage (a scale-down): move its volumes to the units
+            # that stay.
+            case JujuContext(hook_name="data-storage-detaching"):
+                self._on_data_storage_detaching()
             case _:
                 pass
 
@@ -111,7 +129,9 @@ class SeaweedfsK8S(ops.CharmBase):
         state = self._unit_state()
         match state:
             case core.Healthy():
-                event.set_results({"buckets": ", ".join(self._existing_buckets())})
+                # A unit that does not own the buckets has settled none: nothing to report.
+                if isinstance(self._outcome, core.Settlement):
+                    event.set_results({"buckets": ", ".join(self._outcome.buckets)})
             case core.NotAssessed():
                 pass  # nothing was attempted, so there is nothing to report
             case _:
@@ -124,7 +144,7 @@ class SeaweedfsK8S(ops.CharmBase):
             event.fail(gated.message)
             return
 
-        request = core.plan_shell(str(event.params["command"]))
+        request = core.plan_shell(str(event.params["command"]), self._topology)
         if isinstance(request, core.NothingToRun):
             event.fail(request.message)
             return
@@ -141,17 +161,76 @@ class SeaweedfsK8S(ops.CharmBase):
     def _run_shell(self, request: core.ShellRequest) -> core.ShellOutcome:
         try:
             stdout, stderr = self._container.exec(
-                list(request.argv), stdin=request.stdin, timeout=core.SHELL_TIMEOUT
+                list(request.argv), stdin=request.stdin, timeout=request.timeout
             ).wait_output()
         except ops.pebble.Error as e:
             logger.warning("weed shell failed: %s", e)
             return core.ShellFailed(str(e))
         return core.ShellRan(stdout, stderr or "")
 
-    def _existing_buckets(self) -> list[str]:
-        """Return the names of the buckets the reconcile left in place."""
-        assert isinstance(self._outcome, core.Settlement)  # a healthy reconcile has settled
-        return list(self._outcome.buckets)
+    def _on_data_storage_detaching(self):
+        """Move the volumes of the unit to the units that stay, then leave the cluster."""
+        facts = core.DepartureFacts(
+            remaining_units=self.app.planned_units(),
+            pebble=self._unit_facts.pebble,
+            has_volumes=self._has_volumes(),
+        )
+        match core.plan_departure(facts, self._topology):
+            case core.NothingToEvacuate():
+                pass
+            case core.WaitingForPebble() as waiting:
+                self._fail_evacuation(waiting.message)
+            case core.Evacuate() as evacuate:
+                self._evacuate(evacuate)
+            case core.Leave() as leave:
+                self._leave(leave)
+            case other:
+                assert_never(other)
+
+    def _has_volumes(self) -> bool:
+        if isinstance(self._unit_facts.pebble, core.WaitingForPebble):
+            return False
+        return bool(self._container.list_files(core.STORAGE_PATH, pattern=core.VOLUME_FILES))
+
+    def _evacuate(self, evacuate: core.Evacuate):
+        # Stays shown until the unit is gone: nothing later in this hook knows better.
+        self.unit.status = ops.MaintenanceStatus(evacuate.message)
+        match core.judge_session(self._run_shell(evacuate.request)):
+            case core.SessionFailed() as failed:
+                self._fail_evacuation(evacuate.failure(failed))
+            case core.SessionDone():
+                pass
+            case other:
+                assert_never(other)
+        if self._has_volumes():
+            # Left behind: volumes that a unit that stays already has a copy of, or that failed
+            # to move. Only the former may stay.
+            check = self._run_shell(core.plan_copies_check(self._topology))
+            match core.judge_copies(check, self._topology, evacuate.remaining_units):
+                case core.AllCopied():
+                    pass
+                case core.SessionFailed() as failed:
+                    self._fail_evacuation(evacuate.failure(failed))
+                case core.Stranded() | core.Unlisted() as stranded:
+                    self._fail_evacuation(stranded.message)
+                case other:
+                    assert_never(other)
+        self._leave(core.plan_leave(self._topology))
+
+    def _leave(self, leave: core.Leave):
+        match core.judge_session(self._run_shell(leave.request)):
+            case core.SessionFailed() as failed:
+                # No volume is at stake: this only keeps new ones off the unit until its pod is
+                # gone.
+                logger.warning(leave.failure(failed))
+            case core.SessionDone():
+                pass
+            case other:
+                assert_never(other)
+
+    def _fail_evacuation(self, message: str) -> NoReturn:
+        logger.error(message)
+        raise EvacuationError(message)
 
     # Fetch
 
@@ -159,11 +238,17 @@ class SeaweedfsK8S(ops.CharmBase):
     def _container(self) -> ops.Container:
         return self.unit.get_container(core.CONTAINER_NAME)
 
+    @cached_property
+    def _topology(self) -> core.Topology:
+        # Looking up the host name takes a while: only in the hooks that need it, and once.
+        return core.topology(socket.getfqdn(), self.app.name)
+
     def _fetch_unit_facts(self) -> core.UnitFacts:
         return core.UnitFacts(
             leadership=core.Leader() if self.unit.is_leader() else core.NotLeader(),
             pebble=core.Connected() if self._container.can_connect() else core.WaitingForPebble(),
             planned_units=self.app.planned_units(),
+            copies=int(self.config["copies"]),
         )
 
     def _fetch_proxy_env(self) -> core.ProxyEnv:
@@ -184,7 +269,7 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _fetch_bucket_facts(self, relations: list[ops.Relation]) -> core.BucketFacts:
         # Looking up the host name takes a while; do it only if there is a relation to tell it to.
-        host = socket.getfqdn() if relations else ""
+        host = self._topology.master_host if relations else ""
         # An option that was set to an empty string is as good as not set.
         config_bucket = self.model.config.get("bucket")
         return core.BucketFacts(
@@ -214,14 +299,14 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _reconcile(self, scope: core.Scope):
         match core.gate(self._unit_facts):
-            case core.Ready():
-                self._reconcile_ready(scope)
-            case core.ScaledOut() | core.NotLeader() | core.WaitingForPebble():
+            case core.Ready(owns_buckets=owns_buckets):
+                self._reconcile_ready(scope, owns_buckets)
+            case core.WaitingForPebble():
                 pass
             case other:
                 assert_never(other)
 
-    def _reconcile_ready(self, scope: core.Scope):
+    def _reconcile_ready(self, scope: core.Scope, owns_buckets: bool):
         match scope:
             case core.ReconcileAll():
                 answer = self._configure_workload()
@@ -233,12 +318,18 @@ class SeaweedfsK8S(ops.CharmBase):
 
         if isinstance(answer, core.WorkloadFailed):
             self._outcome = answer
-        else:
+        elif owns_buckets:
             self._outcome = self._reconcile_buckets(answer)
+        else:
+            self._outcome = core.judge_serving(answer)
 
     def _configure_workload(self) -> core.S3Response | core.WorkloadFailed:
         """Push the config, add the pebble layer, replan, and wait until S3 answers."""
-        plan = core.plan_workload(self._fetch_proxy_env())
+        plan = core.plan_workload(self._fetch_proxy_env(), self._topology, self._unit_facts.copies)
+        if isinstance(plan, core.InvalidCopies):
+            # A typo must not drop copies: the master keeps running as it is, and the unit status
+            # says why. The buckets are still reconciled, from what the workload answers now.
+            return probe_s3()
 
         self._container.push(core.CONFIG_PATH, plan.config_text, make_dirs=True)
         self._container.add_layer(core.CONTAINER_NAME, plan.layer_json, combine=True)
@@ -306,7 +397,12 @@ class SeaweedfsK8S(ops.CharmBase):
         return settlement
 
     def _attempt(self, requests: tuple[core.BucketRequest, ...]) -> tuple[core.Attempt, ...]:
-        return tuple(core.Attempt(request, create_bucket(request.name)) for request in requests)
+        # The gateway the requirers use makes the bucket: no reliance on the filers' metadata sync
+        # from the pod of the leader. The workload of this unit is still what is waited for.
+        return tuple(
+            core.Attempt(request, create_bucket(request.name, host=self._topology.master_host))
+            for request in requests
+        )
 
     def _update_unit_status(self):
         """Show the status of the unit; runs at the end of every hook, whatever the hook."""

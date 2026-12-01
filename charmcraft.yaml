@@ -30,15 +30,18 @@ description: |
   s3-integrator to configure and no `sync-credentials` action to run.
 
   Things to know before relying on it:
-  - One unit only: with more than one planned unit, every unit is blocked.
+  - Scales out: every unit adds storage; unit 0 runs the SeaweedFS master and serves the S3
+    endpoint the relations get. The `copies` option sets how many units hold each piece of data
+    (1 by default: a unit whose storage is lost takes its data with it). Removing units first
+    moves their data to the units that stay.
   - The credentials do not protect the data. The S3 endpoint (port 8333, plain HTTP) lets anyone
     who can reach it list, read, write and delete every bucket without credentials: the
     `anonymous` identity of its S3 config may do everything, and the charm itself creates the
     buckets that way. A request that carries credentials is checked, so a wrong key is refused
     while none is accepted. Every requirer gets the same pair, `placeholder`. Keep the unit on a
     network you trust.
-  - The data lives on the `data` storage of the unit, which is 1 GiB unless you ask for more when
-    deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
+  - The data lives on the `data` storage of each unit, which is 1 GiB unless you ask for more
+    when deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
   ## Compared to s3-integrator
   The relation data this charm writes, and who decides on the bucket name, are described in the
@@ -89,6 +92,27 @@ config:
         blocked status; the relations then get the bucket they ask for, or the one named after
         them.
 
+    copies:
+      type: int
+      default: 1
+      description: |
+        How many copies of the data the cluster keeps, each on a different unit: 1, 2 or 3.
+
+        With 1, each piece of data is on one unit only: adding units adds space, and a unit whose
+        storage is lost takes its data with it. With 2 or 3, every write goes to that many units
+        and succeeds only once all of them have it. Reads go on with a unit down; writes too, as
+        long as more units than copies are up.
+
+        It applies to all the data, not only to what is written next: within about 17 minutes of a
+        change, the master gives every volume this number of copies, adding or removing copies,
+        and it keeps making again the copies that were lost. It needs at least as many units: with
+        fewer, the units are blocked and writes fail until the application is scaled up. An
+        invalid value blocks the units and leaves the master as it was.
+
+        A copy only protects against losing a unit's storage if the units' storage is on different
+        disks. Replication set per bucket with `fs.configure` is not kept: the master gives every
+        volume this number of copies.
+
 actions:
   reconcile:
     description: |
@@ -96,12 +120,13 @@ actions:
       buckets, relation data) from scratch, regardless of which event triggered it.
   shell:
     description: |
-      Run weed shell commands against the workload's master (port 9333) and filer (port 8888),
-      and return what they print, e.g. `fs.tree /buckets` or `s3.bucket.list`. Run `help` for
-      the list of commands. Several commands, one per line, run in a single session, so that
-      `lock` holds for the commands after it. The results are `output`, what the commands
-      print, and `messages`, what they say on stderr (errors, mostly), if anything. Tabs are
-      expanded to spaces and trailing spaces dropped, so that `juju run` prints lines.
+      Run weed shell commands against the master on unit 0 (port 9333) and the filer of the unit
+      it runs on (port 8888), and return what they print, e.g. `fs.tree /buckets` or
+      `s3.bucket.list`. Run `help` for the list of commands. Several commands, one per line, run
+      in a single session, so that `lock` holds for the commands after it. The results are
+      `output`, what the commands print, and `messages`, what they say on stderr (errors,
+      mostly), if anything. Tabs are expanded to spaces and trailing spaces dropped, so that
+      `juju run` prints lines.
     params:
       command:
         type: string

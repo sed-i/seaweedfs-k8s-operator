@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import ops.testing as testing
 import pytest
-from support import OK, WEED_SHELL, WEED_VERSION, WEED_VERSION_STDOUT
+from support import OK, WEED_SHELL, WEED_VERSION, WEED_VERSION_STDOUT, pod_fqdn
 
 from charm import SeaweedfsK8S
 
@@ -25,18 +25,29 @@ def ctx():
     return testing.Context(SeaweedfsK8S)
 
 
+@pytest.fixture(autouse=True)
+def fqdn():
+    """Put the unit on pod 0; never look up the host name."""
+    with patch("charm.socket.getfqdn", return_value=pod_fqdn(0)) as mock:
+        yield mock
+
+
 @pytest.fixture
-def state():
-    """Start from the leader of one unit, with a reachable workload container."""
+def state(tmp_path):
+    """Start from the leader of one unit, with a reachable workload container and its storage."""
+    data = tmp_path / "data"
+    data.mkdir()
     seaweedfs = testing.Container(
         "seaweedfs",
         can_connect=True,
+        mounts={"data": testing.Mount(location="/data", source=data)},
         execs={
             testing.Exec(WEED_VERSION, stdout=WEED_VERSION_STDOUT),
             testing.Exec(WEED_SHELL),
         },
     )
-    return testing.State(leader=True, containers=[seaweedfs])
+    storage = testing.Storage("data", index=0)
+    return testing.State(leader=True, containers=[seaweedfs], storages=[storage])
 
 
 @pytest.fixture
@@ -51,6 +62,14 @@ def action_failures() -> Iterator[list[testing.ActionFailed]]:
     failures: list[testing.ActionFailed] = []
     yield failures
     assert not failures, f"The action failed: {failures[0]}"
+
+
+@pytest.fixture
+def hook_failures() -> Iterator[list[testing.errors.UncaughtCharmError]]:
+    """Collect the hook failures that no step has expected, and turn them into an error."""
+    failures: list[testing.errors.UncaughtCharmError] = []
+    yield failures
+    assert not failures, f"The hook failed: {failures[0]}"
 
 
 @pytest.fixture(autouse=True)

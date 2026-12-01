@@ -1,10 +1,10 @@
 Feature: Each hook reconciles only what it may have changed
   The workload (config file, pebble layer, service) is restored only on the hooks after which it
-  may be gone or out of date, so that what an admin does to it while troubleshooting stays until
-  then. The buckets and the relation data are cheap and idempotent: they are reconciled on the
-  hooks that may change them, and on update-status. The unit status is set at the end of every
-  hook that learns something new. The defaults and the notation are those of
-  requirements.feature.
+  may be gone or out of date (the container restarted, a new leader, a new charm revision or a
+  config change), so that what an admin does to it while troubleshooting stays until then. The
+  buckets and the relation data are cheap and idempotent: they are reconciled on the hooks that
+  may change them, and on update-status. The unit status is set at the end of every hook that
+  learns something new. The defaults and the notation are those of requirements.feature.
 
   Scenario Outline: The bucket of the config option is created on the hooks unrelated to the relation
     Given the bucket config option is "config-bucket"
@@ -31,7 +31,7 @@ Feature: Each hook reconciles only what it may have changed
       | start   |
       | stop    |
 
-  Scenario Outline: The workload is configured on the hooks after which it may be gone
+  Scenario Outline: The workload is configured on the hooks after which it may be gone or out of date
     Given the bucket config option is "config-bucket"
     When the "<hook>" hook runs
     Then the workload is configured
@@ -42,6 +42,7 @@ Feature: Each hook reconciles only what it may have changed
       | hook           |
       | leader-elected |
       | upgrade-charm  |
+      | config-changed |
 
   Scenario Outline: The hooks that reconcile only the buckets leave the workload alone
     Given the bucket config option is "config-bucket"
@@ -54,7 +55,6 @@ Feature: Each hook reconciles only what it may have changed
     Examples:
       | hook           |
       | update-status  |
-      | config-changed |
 
   Scenario: What an admin did to the workload survives update-status
     Given the bucket config option is "config-bucket"

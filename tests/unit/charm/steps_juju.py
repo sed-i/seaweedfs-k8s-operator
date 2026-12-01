@@ -10,7 +10,7 @@ import re
 import ops
 import ops.testing as testing
 from pytest_bdd import given, parsers, then, when
-from support import expand, hook_event, parse_status, relation, run_action, unescape
+from support import expand, hook_event, parse_status, pod_fqdn, relation, run_action, unescape
 
 # --- Given ---------------------------------------------------------------------------------
 
@@ -18,7 +18,12 @@ from support import expand, hook_event, parse_status, relation, run_action, unes
 # `{name}` of `parsers.parse` is never empty, and the option may be.
 @given(parsers.re(r'the bucket config option is "(?P<name>[^"]*)"'), target_fixture="state")
 def given_the_bucket_config_option_is(state, name):
-    return dataclasses.replace(state, config={"bucket": name})
+    return dataclasses.replace(state, config={**state.config, "bucket": name})
+
+
+@given(parsers.parse("the copies config option is {n:d}"), target_fixture="state")
+def given_the_copies_config_option_is(state, n):
+    return dataclasses.replace(state, config={**state.config, "copies": n})
 
 
 @given(
@@ -43,6 +48,11 @@ def given_the_application_has_planned_units(state, n):
     return dataclasses.replace(state, planned_units=n)
 
 
+@given(parsers.parse("the unit is on pod {n:d}"))
+def given_the_unit_is_on_pod(fqdn, n):
+    fqdn.return_value = pod_fqdn(n)
+
+
 @given(parsers.parse("the unit status is {status}"), target_fixture="state")
 def given_the_unit_status_is(state, status):
     return dataclasses.replace(state, unit_status=parse_status(expand(state, status)))
@@ -59,9 +69,14 @@ def given_the_model_config_is(monkeypatch, key, value):
     parsers.re(r'the "(?P<hook>[^"]*)" hook runs(?: for "(?P<remote_app>\w+)")?'),
     target_fixture="state",
 )
-def the_hook_runs(ctx, state, hook_inputs, hook, remote_app=None):
+def the_hook_runs(ctx, state, hook_inputs, hook_failures, hook, remote_app=None):
     hook_inputs.append(state)
-    return ctx.run(hook_event(ctx, state, hook, remote_app), state)
+    try:
+        return ctx.run(hook_event(ctx, state, hook, remote_app), state)
+    except testing.errors.UncaughtCharmError as failure:
+        # A failure is for a Then step to expect, and the state stays as it was.
+        hook_failures.append(failure)
+        return state
 
 
 # --- When ----------------------------------------------------------------------------------
@@ -83,12 +98,20 @@ def when_the_admin_runs_the_action(ctx, state, action_failures, action, command)
     parsers.parse('the admin sets the bucket config option to "{name}"'), target_fixture="state"
 )
 def when_the_admin_sets_the_bucket_config_option(ctx, state, name):
-    return ctx.run(ctx.on.config_changed(), dataclasses.replace(state, config={"bucket": name}))
+    config = {**state.config, "bucket": name}
+    return ctx.run(ctx.on.config_changed(), dataclasses.replace(state, config=config))
 
 
 @when("the admin unsets the bucket config option", target_fixture="state")
 def when_the_admin_unsets_the_bucket_config_option(ctx, state):
-    return ctx.run(ctx.on.config_changed(), dataclasses.replace(state, config={}))
+    config = {key: value for key, value in state.config.items() if key != "bucket"}
+    return ctx.run(ctx.on.config_changed(), dataclasses.replace(state, config=config))
+
+
+@when(parsers.parse("the admin sets the copies config option to {n:d}"), target_fixture="state")
+def when_the_admin_sets_the_copies_config_option(ctx, state, n):
+    config = {**state.config, "copies": n}
+    return ctx.run(ctx.on.config_changed(), dataclasses.replace(state, config=config))
 
 
 # --- Then ----------------------------------------------------------------------------------
@@ -107,7 +130,7 @@ def then_the_unit_status_went_through(ctx, datatable):
 
 @then(
     parsers.re(
-        r'"(?P<remote_app>\w+)" is given the (?P<key>bucket|access key|secret key)'
+        r'"(?P<remote_app>\w+)" is given the (?P<key>bucket|access key|secret key|endpoint)'
         r' "(?P<value>[^"]*)"'
     )
 )
@@ -145,9 +168,21 @@ def then_the_action_fails_with(action_failures, reason):
     assert re.search(reason, failure.message), failure.message
 
 
+@then(parsers.parse('the hook fails with "{reason}"'))
+def then_the_hook_fails_with(hook_failures, reason):
+    assert hook_failures, "The hook did not fail"
+    failure = hook_failures.pop()
+    assert re.search(reason, str(failure.__cause__)), failure.__cause__
+
+
 @then(parsers.parse('the action reports the buckets "{buckets}"'))
 def then_the_action_reports_the_buckets(ctx, state, buckets):
     assert ctx.action_results == {"buckets": expand(state, buckets)}
+
+
+@then("the action returns no results")
+def then_the_action_returns_no_results(ctx):
+    assert not ctx.action_results
 
 
 @then(parsers.parse('the action returns the output "{output}" and no messages'))

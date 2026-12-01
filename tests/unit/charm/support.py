@@ -12,9 +12,17 @@ import ops.testing as testing
 
 import core
 
+POD_DOMAIN = "seaweedfs-k8s-endpoints.test.svc.cluster.local"
+
+
+def pod_fqdn(n: int) -> str:
+    """Return the FQDN of the pod of ordinal n: where the unit of that ordinal runs."""
+    return f"seaweedfs-k8s-{n}.{POD_DOMAIN}"
+
+
 WEED_VERSION = ("/usr/bin/weed", "version")
 WEED_VERSION_STDOUT = "version 30GB 3.97 76452ab59 linux amd64"
-WEED_SHELL = ("/usr/bin/weed", "shell", "-master=localhost:9333", "-filer=localhost:8888")
+WEED_SHELL = ("/usr/bin/weed", "shell", f"-master={pod_fqdn(0)}:9333", "-filer=localhost:8888")
 
 OK = core.HttpReply(200)
 
@@ -64,9 +72,13 @@ def relation(state: testing.State, remote_app: str) -> testing.Relation:
 
 
 def expand(state: testing.State, text: str) -> str:
-    """Put the id of a relation, or the bucket name rule, in place of its name in braces."""
+    """Put the id of a relation, the FQDN of a pod, or the bucket name rule, in place of its name.
+
+    A name in braces: `{mimir}` for the relation named mimir, `{pod 2}` for pod 2.
+    """
     names = {r.remote_app_name: r.id for r in state.relations}
-    return text.format_map({"bucket name rule": BUCKET_NAME_RULE, **names})
+    pods = {f"pod {n}": pod_fqdn(n) for n in range(8)}
+    return text.format_map({"bucket name rule": BUCKET_NAME_RULE, **pods, **names})
 
 
 def hook_event(
@@ -78,6 +90,8 @@ def hook_event(
         return getattr(ctx.on, event)(relation(state, remote_app))
     seaweedfs = state.get_container("seaweedfs")
     match hook:
+        case "data-storage-detaching":
+            return ctx.on.storage_detaching(state.get_storage("data"))
         case "seaweedfs-pebble-ready":
             return ctx.on.pebble_ready(seaweedfs)
         case "seaweedfs-pebble-check-failed":

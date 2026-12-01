@@ -65,16 +65,10 @@ Feature: The reconcile action recreates the world
     Then the action fails with "S3 endpoint unreachable: refused"
     And no bucket is created
 
-  Scenario: A unit that is not the leader cannot reconcile
+  Scenario: A unit that is not the leader reconciles its workload, not the buckets
     Given the unit is not the leader
     And the bucket config option is "config-bucket"
     When the admin runs the "reconcile" action
-    Then the action fails with "Idle: only the leader unit is active"
+    Then the workload is configured
     And no bucket is created
-
-  Scenario: The leader of a scaled-out application cannot reconcile
-    Given the application has 2 planned units
-    And the bucket config option is "config-bucket"
-    When the admin runs the "reconcile" action
-    Then the action fails with "scale to 1 unit"
-    And no bucket is created
+    And the action returns no results

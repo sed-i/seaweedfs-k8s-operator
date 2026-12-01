@@ -22,6 +22,7 @@ WEED_PATH = "/usr/bin/weed"
 # The ports `weed server` listens on by default; the layer does not override them.
 MASTER_PORT = 9333
 FILER_PORT = 8888
+VOLUME_PORT = 8080
 
 # Each bucket is a collection of its own, and a collection needs a volume before its first write.
 # With `-volume.max=0`, weed 4 counts how many volumes of `-master.volumeSizeLimitMB` fit in the
@@ -47,25 +48,10 @@ class Leader:
 
 @dataclass(frozen=True)
 class NotLeader:
-    """Scaling is not supported: only the leader unit does anything."""
-
-    @property
-    def message(self) -> str:
-        """Return the text to show to the admin."""
-        return "Idle: only the leader unit is active"
+    """This unit is not the leader: the buckets and the relation data are not its to reconcile."""
 
 
 Leadership = Leader | NotLeader
-
-
-@dataclass(frozen=True)
-class ScaledOut:
-    """Scaling is not supported: each unit has its own store, so more than one would diverge."""
-
-    @property
-    def message(self) -> str:
-        """Return the text to show to the admin."""
-        return "Scaling not supported: scale to 1 unit"
 
 
 @dataclass(frozen=True)
@@ -93,22 +79,25 @@ class UnitFacts:
     leadership: Leadership
     pebble: PebbleConnection
     planned_units: int  # how many units the application is scaled to
+    copies: int  # the copies config option, as set
 
 
 @dataclass(frozen=True)
 class Ready:
-    """The unit can act: it is the only unit, it is the leader, and its container is reachable."""
+    """The unit can act: its container is reachable.
+
+    Only the leader owns the buckets and the relation data, as only it may write the application
+    data.
+    """
+
+    owns_buckets: bool
 
 
-def gate(unit: UnitFacts) -> ScaledOut | NotLeader | WaitingForPebble | Ready:
+def gate(unit: UnitFacts) -> WaitingForPebble | Ready:
     """Return whether the unit can act in this hook, whatever the event, and if not, why not."""
-    if unit.planned_units > 1:
-        return ScaledOut()
-    if isinstance(unit.leadership, NotLeader):
-        return unit.leadership
     if isinstance(unit.pebble, WaitingForPebble):
         return unit.pebble
-    return Ready()
+    return Ready(owns_buckets=isinstance(unit.leadership, Leader))
 
 
 @dataclass(frozen=True)
@@ -122,10 +111,123 @@ class ReconcileAll:
 
 @dataclass(frozen=True)
 class ReconcileBuckets:
-    """Probe the S3 endpoint once, then reconcile the buckets; leave the workload alone."""
+    """Probe the S3 endpoint once, then reconcile the buckets if the unit owns them.
+
+    The workload is left alone.
+    """
 
 
 Scope = ReconcileAll | ReconcileBuckets
+
+
+# ---------------------------------------------------------------------------------------------
+# Topology: where the unit is in the cluster
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Topology:
+    """Where the unit is in the cluster.
+
+    Juju runs the units as the pods of a StatefulSet named after the application,
+    `<app>-<ordinal>`, at `<pod>.<domain>` (the headless `<app>-endpoints` service). Pod 0 is
+    there for as long as the application is, as a StatefulSet scales down from the highest
+    ordinal: the master, and the S3 endpoint the relations get, are on it.
+    """
+
+    app_name: str
+    ordinal: int
+    domain: str  # what follows the pod name in the FQDN
+
+    def pod_host(self, ordinal: int) -> str:
+        """Return the FQDN of the pod of this ordinal."""
+        return f"{self.app_name}-{ordinal}.{self.domain}"
+
+    @property
+    def host(self) -> str:
+        """Return the FQDN of this unit: its `-ip`, the identity of its servers."""
+        return self.pod_host(self.ordinal)
+
+    @property
+    def master_host(self) -> str:
+        """Return the FQDN of the pod the master runs on."""
+        return self.pod_host(0)
+
+    @property
+    def is_master(self) -> bool:
+        """Return whether the master runs on this unit."""
+        return self.ordinal == 0
+
+
+def topology(fqdn: str, app_name: str) -> Topology:
+    """Return where the unit is, from its FQDN: `<app>-<ordinal>.<domain>`."""
+    pod, _, domain = fqdn.partition(".")
+    return Topology(app_name, int(pod.removeprefix(f"{app_name}-")), domain)
+
+
+# ---------------------------------------------------------------------------------------------
+# Copies: how many units hold each volume
+# ---------------------------------------------------------------------------------------------
+
+MAX_COPIES = 3
+
+
+@dataclass(frozen=True)
+class CopiesOk:
+    """The cluster can keep the copies the admin asks for."""
+
+
+@dataclass(frozen=True)
+class InvalidCopies:
+    """The copies option is out of range.
+
+    The master is left as it is, so that a typo never drops copies.
+    """
+
+    copies: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return f"Invalid copies {self.copies}: use 1, 2 or 3"
+
+
+@dataclass(frozen=True)
+class TooFewUnits:
+    """More copies than units: the master still asks for them, so writes fail until scaled up."""
+
+    copies: int
+    units: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return (
+            f"copies={self.copies} needs {self.copies} units, the application has {self.units}: "
+            "writes fail until it scales up"
+        )
+
+
+def _is_valid_copies(copies: int) -> bool:
+    return 1 <= copies <= MAX_COPIES
+
+
+def check_copies(copies: int, planned_units: int) -> CopiesOk | InvalidCopies | TooFewUnits:
+    """Return whether the cluster can keep this many copies, with this many units."""
+    if not _is_valid_copies(copies):
+        return InvalidCopies(copies)
+    if copies > planned_units:
+        return TooFewUnits(copies, planned_units)
+    return CopiesOk()
+
+
+def replication(copies: int) -> str:
+    """Return the replication for this many copies, each on another server of the one rack.
+
+    The units are in one rack (the charm sets no data center nor rack), so only the third digit,
+    the extra copies on other servers of the same rack, can be satisfied.
+    """
+    return f"00{copies - 1}"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -150,16 +252,81 @@ class WorkloadPlan:
     layer_json: str  # deep-sorted, so that an unchanged layer never restarts the workload
 
 
-def plan_workload(proxy: ProxyEnv) -> WorkloadPlan:
-    """Return the config file and pebble layer the workload should run with."""
+def plan_workload(
+    proxy: ProxyEnv, topology: Topology, copies: int
+) -> WorkloadPlan | InvalidCopies:
+    """Return the config file and pebble layer the workload should run with.
+
+    Only the master depends on `copies`, which it enforces on all the data: the other units get
+    the same layer whatever the number.
+    """
+    if topology.is_master and not _is_valid_copies(copies):
+        return InvalidCopies(copies)
     config_text = Config().build()
     # Changing the config must restart the service: the hash goes into its environment.
     config_hash = hashlib.sha512(config_text.encode()).hexdigest()
-    layer_json = json.dumps(_layer(config_hash, proxy), sort_keys=True)
+    layer_json = json.dumps(_layer(config_hash, proxy, topology, copies), sort_keys=True)
     return WorkloadPlan(config_text=config_text, layer_json=layer_json)
 
 
-def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
+def _command(topology: Topology, copies: int) -> str:
+    """Return the command of the workload: the master is on pod 0, the others report to it."""
+    flags = [
+        "-filer",
+        "-filer.maxMB=64",
+        f"-dir={STORAGE_PATH}",
+        "-s3",
+        f"-s3.config={CONFIG_PATH}",
+        f"-ip={topology.host}",
+        "-ip.bind=0.0.0.0",
+    ]
+    if topology.is_master:
+        flags += [
+            f"-master.defaultReplication={replication(copies)}",
+            "-master.electionTimeout 1s",
+            "-master.volumeSizeLimitMB=1024",
+        ]
+    else:
+        flags += ["-master=false", f"-master.peers={topology.master_host}:{MASTER_PORT}"]
+    flags.append(f"-volume.max={MAX_VOLUME_COUNT}")
+    return " ".join([f"{WEED_PATH} server", *flags])
+
+
+def _maintenance_script(copies: int) -> str:
+    """Return what the master runs every few minutes to keep `copies` copies of every volume.
+
+    The replication of the volumes that have another one is set first; then the missing copies
+    are made and the surplus ones purged, which also makes again the copies that were lost.
+    """
+    commands = (
+        "lock",
+        f"volume.configure.replication -replication={replication(copies)}",
+        "volume.fix.replication -apply",
+        "unlock",
+    )
+    return ";".join(commands)
+
+
+def _environment(
+    config_hash: str, proxy: ProxyEnv, topology: Topology, copies: int
+) -> dict[str, str]:
+    environment = {
+        "_config_hash": config_hash,  # Restarts the service via pebble replan
+        "https_proxy": proxy.https,
+        "http_proxy": proxy.http,
+        "no_proxy": proxy.no_proxy,
+        "WEED_MASTER_VOLUME_GROWTH_COPY_OTHER": "1",
+        "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1",
+        "WEED_MASTER_VOLUME_GROWTH_COPY_2": "1",
+        "WEED_MASTER_VOLUME_GROWTH_COPY_3": "1",
+    }
+    if topology.is_master:
+        # On the master only, so that a change of `copies` restarts pod 0 alone.
+        environment["WEED_MASTER_MAINTENANCE_SCRIPTS"] = _maintenance_script(copies)
+    return environment
+
+
+def _layer(config_hash: str, proxy: ProxyEnv, topology: Topology, copies: int) -> dict[str, Any]:
     return {
         "summary": "seaweedfs-k8s layer",
         "description": "seaweedfs-k8s layer",
@@ -167,26 +334,9 @@ def _layer(config_hash: str, proxy: ProxyEnv) -> dict[str, Any]:
             CONTAINER_NAME: {
                 "override": "replace",
                 "summary": "seaweedfs-k8s service",
-                "command": (
-                    f"{WEED_PATH} server -filer -filer.maxMB=64 "
-                    f"-dir={STORAGE_PATH} "
-                    f"-s3 -s3.config={CONFIG_PATH} "
-                    "-ip.bind=0.0.0.0 "
-                    "-master.electionTimeout 1s "
-                    "-master.volumeSizeLimitMB=1024 "
-                    f"-volume.max={MAX_VOLUME_COUNT}"
-                ),
+                "command": _command(topology, copies),
                 "startup": "enabled",
-                "environment": {
-                    "_config_hash": config_hash,  # Restarts the service via pebble replan
-                    "https_proxy": proxy.https,
-                    "http_proxy": proxy.http,
-                    "no_proxy": proxy.no_proxy,
-                    "WEED_MASTER_VOLUME_GROWTH_COPY_OTHER": "1",
-                    "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1",
-                    "WEED_MASTER_VOLUME_GROWTH_COPY_2": "1",
-                    "WEED_MASTER_VOLUME_GROWTH_COPY_3": "1",
-                },
+                "environment": _environment(config_hash, proxy, topology, copies),
             },
         },
         "checks": {
@@ -262,7 +412,7 @@ class BucketFacts:
     """Everything the bucket decisions depend on."""
 
     config_bucket: str | None  # None if the `bucket` config option is not set
-    endpoint_host: str  # the host at which the related apps reach the S3 endpoint
+    endpoint_host: str  # the host at which the related apps reach the S3 endpoint: pod 0
     relations: tuple[RelationFact, ...]
 
 
@@ -588,22 +738,50 @@ class WorkloadFailed:
         return f"Workload failed to start: {' '.join(self.reason.split())}"
 
 
-# `WorkloadFailed` and `NotAssessed` do double duty: they are what the hook produced (the
-# outcome) and, unchanged, also what they say about the unit (its state); only a `Settlement`
-# has to be interpreted into a state.
+# `WorkloadFailed`, `NotAssessed` and `NotServing` do double duty: they are what the hook
+# produced (the outcome) and, unchanged, also what they say about the unit (its state); only a
+# `Settlement` and a `Serving` have to be interpreted into a state.
 @dataclass(frozen=True)
 class NotAssessed:
     """This hook did not attempt the buckets, so nothing new is known about them."""
 
 
+@dataclass(frozen=True)
+class Serving:
+    """The S3 endpoint of the unit answers; the buckets are the leader's to reconcile."""
 
-HookOutcome = Settlement | WorkloadFailed | NotAssessed
+
+@dataclass(frozen=True)
+class NotServing:
+    """The S3 endpoint of the unit did not answer. It may well be starting."""
+
+    reason: str
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin."""
+        return f"S3 endpoint unreachable: {self.reason}"
+
+
+def judge_serving(answer: S3Response) -> Serving | NotServing:
+    """Decide whether the S3 endpoint is up: any HTTP reply counts, as for `wait_for_s3`."""
+    match answer:
+        case HttpReply():
+            return Serving()
+        case NoReply(reason=reason):
+            return NotServing(reason)
+        case other:
+            assert_never(other)
+
+
+HookOutcome = Settlement | WorkloadFailed | NotAssessed | Serving | NotServing
 UnitState = (
-    ScaledOut
-    | NotLeader
-    | WaitingForPebble
+    WaitingForPebble
     | WorkloadFailed
+    | InvalidCopies
+    | TooFewUnits
     | NotAssessed
+    | NotServing
     | WaitingForS3
     | BucketsRejected
     | Healthy
@@ -615,13 +793,28 @@ def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
     gated = gate(unit)
     if not isinstance(gated, Ready):
         return gated
-    if isinstance(outcome, WorkloadFailed | NotAssessed):
+    if isinstance(outcome, WorkloadFailed):
         return outcome
+    # Computed from the facts, so shown on every hook and on every unit.
+    copies = check_copies(unit.copies, unit.planned_units)
+    if not isinstance(copies, CopiesOk):
+        return copies
+    match outcome:
+        case NotAssessed() | NotServing():
+            return outcome
+        case Serving():
+            return Healthy()
+        case Settlement():
+            return _settled_state(outcome)
+        case other:
+            assert_never(other)
 
-    permanent = tuple(f for f in outcome.failures if isinstance(f, PermanentFailure))
+
+def _settled_state(settlement: Settlement) -> WaitingForS3 | BucketsRejected | Healthy:
+    permanent = tuple(f for f in settlement.failures if isinstance(f, PermanentFailure))
     if permanent:
         return BucketsRejected(permanent)
-    transient = tuple(f for f in outcome.failures if isinstance(f, TransientFailure))
+    transient = tuple(f for f in settlement.failures if isinstance(f, TransientFailure))
     if transient:
         return WaitingForS3(transient)
     return Healthy()
@@ -657,9 +850,9 @@ UnitStatus = ShowBlocked | ShowWaiting | ShowActive | KeepStatus
 def unit_status(state: UnitState) -> UnitStatus:
     """Return the status to show for the state of the unit."""
     match state:
-        case ScaledOut() | NotLeader() | WorkloadFailed() | BucketsRejected():
+        case WorkloadFailed() | InvalidCopies() | TooFewUnits() | BucketsRejected():
             return ShowBlocked(state.message)
-        case WaitingForPebble() | WaitingForS3():
+        case WaitingForPebble() | WaitingForS3() | NotServing():
             return ShowWaiting(state.message)
         case NotAssessed():
             return KeepStatus()
@@ -690,6 +883,24 @@ class ShellRequest:
     argv: tuple[str, ...]
     stdin: str
     commands: int  # how many commands are in `stdin`
+    timeout: float  # seconds
+
+
+def _shell_argv(topology: Topology) -> tuple[str, ...]:
+    """Return the `weed shell` command: the master is on pod 0, the filer is this unit's."""
+    return (
+        WEED_PATH,
+        "shell",
+        f"-master={topology.master_host}:{MASTER_PORT}",
+        f"-filer=localhost:{FILER_PORT}",
+    )
+
+
+def _session(topology: Topology, commands: tuple[str, ...], timeout: float) -> ShellRequest:
+    """Return the session that types the commands, one per line, into a `weed shell`."""
+    return ShellRequest(
+        _shell_argv(topology), "".join(f"{c}\n" for c in commands), len(commands), timeout
+    )
 
 
 @dataclass(frozen=True)
@@ -702,7 +913,7 @@ class NothingToRun:
         return "No command given. Example: command='fs.tree /buckets'"
 
 
-def plan_shell(command: str) -> ShellRequest | NothingToRun:
+def plan_shell(command: str, topology: Topology) -> ShellRequest | NothingToRun:
     """Return the session that runs the commands, one per line, in a single `weed shell`.
 
     One session, not one per command, so that commands that depend on the session (`lock`)
@@ -711,13 +922,7 @@ def plan_shell(command: str) -> ShellRequest | NothingToRun:
     lines = tuple(stripped for line in command.splitlines() if (stripped := line.strip()))
     if not lines:
         return NothingToRun()
-    argv = (
-        WEED_PATH,
-        "shell",
-        f"-master=localhost:{MASTER_PORT}",
-        f"-filer=localhost:{FILER_PORT}",
-    )
-    return ShellRequest(argv, "".join(f"{line}\n" for line in lines), len(lines))
+    return _session(topology, lines, SHELL_TIMEOUT)
 
 
 @dataclass(frozen=True)
@@ -792,3 +997,219 @@ def _printable(text: str) -> str:
     """
     lines = (line.expandtabs().rstrip() for line in text.splitlines())
     return "\n".join(lines).strip("\n")
+
+
+# ---------------------------------------------------------------------------------------------
+# Departure: a unit that is removed moves its volumes to the units that stay
+# ---------------------------------------------------------------------------------------------
+
+VOLUME_FILES = "*.dat"  # the data files of the volumes, at the top of STORAGE_PATH
+# A timed-out evacuation fails the hook; Juju retries it, and it goes on from the volumes left.
+EVACUATION_TIMEOUT = 3600  # seconds
+# What non-interactive `weed shell` prints on stderr when a command fails (`processEachCmd` and
+# `RunShell` of weed/shell/shell_liner.go); older weed exits 0 even then.
+_SHELL_ERRORS = ("error: ", "unknown command: ", "cannot connect to master")
+_DATA_NODE = re.compile(r"DataNode (\S+)")
+_VOLUME = re.compile(r"\bvolume Id:(\d+),")
+
+
+@dataclass(frozen=True)
+class SessionDone:
+    """Every command of the session went through."""
+
+
+@dataclass(frozen=True)
+class SessionFailed:
+    """A weed shell session that changes the cluster did not go through."""
+
+    reason: str  # on one line
+
+
+@dataclass(frozen=True)
+class DepartureFacts:
+    """What is known about the unit that is being removed."""
+
+    remaining_units: int  # the planned units: those that stay
+    pebble: PebbleConnection
+    has_volumes: bool  # volume files in the storage; False if pebble is not reachable
+
+
+@dataclass(frozen=True)
+class NothingToEvacuate:
+    """The application goes away with the unit: there is no unit to move the volumes to."""
+
+
+@dataclass(frozen=True)
+class Evacuate:
+    """Keep new volumes and writes off this unit, and move its volumes to the units that stay.
+
+    The target holds no copy of the volume yet; the units that stay are tried in turn.
+    """
+
+    request: ShellRequest
+    remaining_units: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to show to the admin while the volumes move."""
+        return "Evacuating volumes to the units that stay"
+
+    def failure(self, failed: SessionFailed) -> str:
+        """Return the text to log, and to fail the hook with."""
+        return f"Volume evacuation failed: {failed.reason}"
+
+
+@dataclass(frozen=True)
+class Leave:
+    """Take the volume server of this unit out of the cluster.
+
+    Nothing new lands on it until its pod is gone.
+    """
+
+    request: ShellRequest
+
+    def failure(self, failed: SessionFailed) -> str:
+        """Return the text to log."""
+        return f"Leaving the cluster failed: {failed.reason}"
+
+
+@dataclass(frozen=True)
+class AllCopied:
+    """Every volume left on this unit has a copy on a unit that stays."""
+
+
+@dataclass(frozen=True)
+class Stranded:
+    """Volumes of this unit that no unit that stays has a copy of."""
+
+    volume_ids: tuple[int, ...]  # sorted
+
+    @property
+    def message(self) -> str:
+        """Return the text to log, and to fail the hook with."""
+        ids = ", ".join(map(str, self.volume_ids))
+        return f"Volume evacuation failed: no unit that stays has a copy of volume {ids}"
+
+
+@dataclass(frozen=True)
+class Unlisted:
+    """The cluster does not list this unit's volume server: what it holds cannot be told."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to log, and to fail the hook with."""
+        return "Volume evacuation failed: the volume server of this unit is not in the cluster"
+
+
+def _volume_server(topology: Topology, ordinal: int) -> str:
+    return f"{topology.pod_host(ordinal)}:{VOLUME_PORT}"
+
+
+def plan_departure(
+    facts: DepartureFacts, topology: Topology
+) -> NothingToEvacuate | WaitingForPebble | Evacuate | Leave:
+    """Return what the unit does about its volumes before it goes.
+
+    The units that stay are those of the ordinals below the planned units. They are tried in
+    turn, starting at the one of this unit's ordinal modulo their number, so that units that leave
+    together start on different ones, and no volume is ever sent to another unit that leaves.
+    `-skipNonMoveable` lets a pass skip a volume its target holds a copy of already: the next
+    pass tries the next unit. It also skips failed moves, which the check of the copies catches.
+    """
+    remaining = facts.remaining_units
+    if remaining == 0:
+        return NothingToEvacuate()
+    if isinstance(facts.pebble, WaitingForPebble):
+        return facts.pebble
+    if not facts.has_volumes:
+        return plan_leave(topology)
+
+    me = _volume_server(topology, topology.ordinal)
+    staying = tuple((topology.ordinal + i) % remaining for i in range(remaining))
+    commands = (
+        "lock",
+        f"volumeServer.state -nodes {me} -maintenanceOn",
+        *(
+            f"volumeServer.evacuate -node {me} -target {_volume_server(topology, target)}"
+            " -skipNonMoveable -apply"
+            for target in staying
+        ),
+        "unlock",
+    )
+    return Evacuate(_session(topology, commands, EVACUATION_TIMEOUT), remaining)
+
+
+def plan_leave(topology: Topology) -> Leave:
+    """Return the session that takes the volume server of this unit out of the cluster.
+
+    A session of its own: `weed shell` runs the next command after a failed one, so leaving
+    after a failed evacuation would drop the node from the topology with volumes still on its
+    disk, and no retry could evacuate it.
+    """
+    me = _volume_server(topology, topology.ordinal)
+    commands = (
+        "lock",
+        f"volumeServer.state -nodes {me} -maintenanceOn",
+        f"volumeServer.leave -node {me} -apply",
+        "unlock",
+    )
+    return Leave(_session(topology, commands, SHELL_TIMEOUT))
+
+
+def plan_copies_check(topology: Topology) -> ShellRequest:
+    """Return the session that lists the volumes of every volume server of the cluster."""
+    return _session(topology, ("volume.list",), SHELL_TIMEOUT)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def judge_session(outcome: ShellOutcome) -> SessionDone | SessionFailed:
+    """Decide whether every command of a session went through.
+
+    `weed shell` goes on to the next command after a failed one, and its exit code says so only
+    in later versions: what it printed on stderr is looked at too.
+    """
+    match outcome:
+        case ShellFailed(reason=reason):
+            return SessionFailed(_one_line(reason))
+        case ShellRan(stderr=stderr):
+            lines = (line.lstrip(".").rstrip() for line in stderr.splitlines())
+            errors = [line for line in lines if line.startswith(_SHELL_ERRORS)]
+            return SessionFailed("; ".join(errors)) if errors else SessionDone()
+        case other:
+            assert_never(other)
+
+
+def _volumes_by_node(listing: str) -> dict[str, set[int]]:
+    """Return the ids of the volumes of each data node of a `volume.list` listing."""
+    volumes: dict[str, set[int]] = {}
+    node: set[int] | None = None
+    for line in listing.splitlines():
+        if found := _DATA_NODE.search(line):
+            node = volumes.setdefault(found[1], set())
+        elif node is not None and (found := _VOLUME.search(line)):
+            node.add(int(found[1]))
+    return volumes
+
+
+def judge_copies(
+    outcome: ShellOutcome, topology: Topology, remaining_units: int
+) -> AllCopied | Stranded | Unlisted | SessionFailed:
+    """Decide whether every volume left on this unit has a copy on a unit that stays."""
+    if isinstance(outcome, ShellFailed):
+        return SessionFailed(_one_line(outcome.reason))
+    judged = judge_session(outcome)
+    if isinstance(judged, SessionFailed):
+        return judged
+
+    volumes = _volumes_by_node(outcome.stdout)
+    mine = volumes.get(_volume_server(topology, topology.ordinal))
+    if mine is None:
+        return Unlisted()
+    kept: set[int] = set()
+    for ordinal in range(remaining_units):
+        kept |= volumes.get(_volume_server(topology, ordinal), set())
+    stranded = sorted(mine - kept)
+    return Stranded(tuple(stranded)) if stranded else AllCopied()

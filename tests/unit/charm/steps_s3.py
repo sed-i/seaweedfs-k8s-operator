@@ -8,7 +8,7 @@
 from unittest.mock import Mock
 
 from pytest_bdd import given, parsers, then
-from support import OK, expand, parse_reply
+from support import OK, expand, parse_reply, pod_fqdn
 
 import core
 
@@ -31,7 +31,7 @@ def given_bucket_creation_gets(create_bucket, reply, once):
 @given(parsers.parse('creating the bucket "{bucket}" gets {reply}'))
 def given_creating_the_bucket_gets(state, create_bucket, bucket, reply):
     failing, failure = expand(state, bucket), parse_reply(reply)
-    create_bucket.side_effect = lambda name: failure if name == failing else OK
+    create_bucket.side_effect = lambda name, **_: failure if name == failing else OK
 
 
 # --- Then ----------------------------------------------------------------------------------
@@ -44,6 +44,12 @@ def created(create_bucket: Mock) -> list[str]:
 @then("no bucket is created")
 def then_no_bucket_is_created(create_bucket):
     create_bucket.assert_not_called()
+
+
+@then("the buckets are created at the S3 endpoint of pod 0")
+def then_the_buckets_are_created_at_the_s3_endpoint_of_pod_0(create_bucket):
+    assert create_bucket.called
+    assert all(call.kwargs == {"host": pod_fqdn(0)} for call in create_bucket.call_args_list)
 
 
 @then(parsers.parse('the bucket "{names}" is created'))

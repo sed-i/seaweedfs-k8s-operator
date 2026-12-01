@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import re
 
 import pytest
 from ops.pebble import Layer
@@ -12,6 +13,9 @@ from ops.pebble import Layer
 import core
 
 PROXY = core.ProxyEnv(https="https://proxy:1", http="http://proxy:2", no_proxy="a,b")
+DOMAIN = "seaweedfs-k8s-endpoints.m.svc.cluster.local"
+MASTER = core.topology(f"seaweedfs-k8s-0.{DOMAIN}", "seaweedfs-k8s")
+MEMBER = core.topology(f"seaweedfs-k8s-2.{DOMAIN}", "seaweedfs-k8s")
 
 
 def layer_of(plan):
@@ -21,63 +25,150 @@ def layer_of(plan):
 # --- Gate ----------------------------------------------------------------------------------
 
 
-def unit(leader=True, pebble=True, planned_units=1):
+def unit(leader=True, pebble=True, planned_units=1, copies=1):
     return core.UnitFacts(
         leadership=core.Leader() if leader else core.NotLeader(),
         pebble=core.Connected() if pebble else core.WaitingForPebble(),
         planned_units=planned_units,
+        copies=copies,
     )
 
 
-def test_a_lone_leader_with_pebble_is_ready():
-    assert core.gate(unit()) == core.Ready()
+def test_the_leader_with_pebble_is_ready_and_owns_the_buckets():
+    assert core.gate(unit()) == core.Ready(owns_buckets=True)
 
 
-def test_a_non_leader_is_gated():
-    assert core.gate(unit(leader=False)) == core.NotLeader()
-
-
-def test_a_missing_pebble_is_gated():
-    assert core.gate(unit(pebble=False)) == core.WaitingForPebble()
-
-
-def test_a_non_leader_is_gated_before_missing_pebble():
-    assert core.gate(unit(leader=False, pebble=False)) == core.NotLeader()
+def test_a_non_leader_with_pebble_is_ready_but_owns_no_buckets():
+    assert core.gate(unit(leader=False)) == core.Ready(owns_buckets=False)
 
 
 @pytest.mark.parametrize("leader", [True, False])
-@pytest.mark.parametrize("pebble", [True, False])
-def test_every_unit_of_a_scaled_out_application_is_gated(leader, pebble):
-    assert core.gate(unit(leader, pebble, planned_units=2)) == core.ScaledOut()
+def test_a_missing_pebble_is_gated(leader):
+    assert core.gate(unit(leader=leader, pebble=False)) == core.WaitingForPebble()
 
 
-def test_scaled_out_message_says_what_to_do():
-    assert core.ScaledOut().message == "Scaling not supported: scale to 1 unit"
+# --- Topology ------------------------------------------------------------------------------
+
+
+def test_the_master_is_on_pod_0_whichever_unit_asks():
+    assert MASTER.is_master
+    assert not MEMBER.is_master
+    assert MASTER.master_host == MEMBER.master_host == f"seaweedfs-k8s-0.{DOMAIN}"
+
+
+def test_a_unit_is_on_the_pod_of_its_ordinal():
+    assert MEMBER.ordinal == 2
+    assert MEMBER.host == f"seaweedfs-k8s-2.{DOMAIN}"
+    assert MEMBER.pod_host(7) == f"seaweedfs-k8s-7.{DOMAIN}"
+
+
+def test_an_app_name_that_ends_in_a_digit_does_not_confuse_the_ordinal():
+    unit = core.topology("s3-2-10.s3-2-endpoints.m.svc.cluster.local", "s3-2")
+    assert unit.ordinal == 10
+    assert unit.master_host == "s3-2-0.s3-2-endpoints.m.svc.cluster.local"
+
+
+# --- Copies --------------------------------------------------------------------------------
+
+
+def test_the_copies_fit_when_there_are_enough_units():
+    assert core.check_copies(1, 1) == core.CopiesOk()
+    assert core.check_copies(3, 5) == core.CopiesOk()
+
+
+def test_more_copies_than_units_cannot_be_kept():
+    state = core.check_copies(2, 1)
+    assert state == core.TooFewUnits(2, 1)
+    assert isinstance(state, core.TooFewUnits)
+    assert state.message == (
+        "copies=2 needs 2 units, the application has 1: writes fail until it scales up"
+    )
+
+
+@pytest.mark.parametrize("copies, units", [(0, 3), (4, 5), (-1, 1)])
+def test_copies_out_of_range_are_invalid_whatever_the_units(copies, units):
+    state = core.check_copies(copies, units)
+    assert state == core.InvalidCopies(copies)
+    assert isinstance(state, core.InvalidCopies)
+    assert state.message == f"Invalid copies {copies}: use 1, 2 or 3"
+
+
+@pytest.mark.parametrize("copies, replication", [(1, "000"), (2, "001"), (3, "002")])
+def test_each_copy_is_on_another_server_of_the_one_rack(copies, replication):
+    assert core.replication(copies) == replication
 
 
 # --- Workload plan -------------------------------------------------------------------------
 
 
+def workload_of(topology=MASTER, copies=1) -> core.WorkloadPlan:
+    plan = core.plan_workload(PROXY, topology, copies)
+    assert isinstance(plan, core.WorkloadPlan)
+    return plan
+
+
 def test_workload_layer_is_a_valid_pebble_layer():
-    layer = Layer(core.plan_workload(PROXY).layer_json)
+    layer = Layer(workload_of().layer_json)
     assert list(layer.services) == ["seaweedfs"]
     assert list(layer.checks) == ["s3-online"]
 
 
 def test_workload_layer_is_deep_sorted():
     # The same layer must always give the same text, or pebble restarts the workload.
-    text = core.plan_workload(PROXY).layer_json
+    text = workload_of().layer_json
     assert text == json.dumps(json.loads(text), sort_keys=True)
 
 
 def test_workload_command_uses_the_config_and_storage_paths():
-    command = layer_of(core.plan_workload(PROXY))["services"]["seaweedfs"]["command"]
+    command = layer_of(workload_of())["services"]["seaweedfs"]["command"]
     assert "-s3.config=/config/s3.json" in command
     assert "-dir=/data" in command
 
 
+def command_of(topology, copies=1):
+    return layer_of(workload_of(topology, copies))["services"]["seaweedfs"]["command"]
+
+
+def env_of(topology, copies=1):
+    return layer_of(workload_of(topology, copies))["services"]["seaweedfs"]["environment"]
+
+
+def test_the_master_runs_the_master_volume_server_filer_and_s3():
+    assert command_of(MASTER) == (
+        "/usr/bin/weed server -filer -filer.maxMB=64 -dir=/data -s3 -s3.config=/config/s3.json "
+        f"-ip=seaweedfs-k8s-0.{DOMAIN} -ip.bind=0.0.0.0 -master.defaultReplication=000 "
+        "-master.electionTimeout 1s -master.volumeSizeLimitMB=1024 -volume.max=10000"
+    )
+
+
+def test_the_other_units_run_without_a_master_and_report_to_the_one_on_pod_0():
+    assert command_of(MEMBER) == (
+        "/usr/bin/weed server -filer -filer.maxMB=64 -dir=/data -s3 -s3.config=/config/s3.json "
+        f"-ip=seaweedfs-k8s-2.{DOMAIN} -ip.bind=0.0.0.0 -master=false "
+        f"-master.peers=seaweedfs-k8s-0.{DOMAIN}:9333 -volume.max=10000"
+    )
+
+
+def test_the_master_keeps_as_many_copies_as_asked_and_repairs_them():
+    assert "-master.defaultReplication=001" in command_of(MASTER, 2).split()
+    assert env_of(MASTER, 2)["WEED_MASTER_MAINTENANCE_SCRIPTS"] == (
+        "lock;volume.configure.replication -replication=001;volume.fix.replication -apply;unlock"
+    )
+
+
+def test_the_other_units_do_not_depend_on_the_copies():
+    # So that a change of the copies restarts the master alone, and a typo restarts nothing.
+    assert workload_of(MEMBER, 1) == workload_of(MEMBER, 3) == workload_of(MEMBER, 0)
+    assert "WEED_MASTER_MAINTENANCE_SCRIPTS" not in env_of(MEMBER)
+
+
+@pytest.mark.parametrize("copies", [0, 4])
+def test_the_master_has_no_plan_for_an_invalid_copies(copies):
+    assert core.plan_workload(PROXY, MASTER, copies) == core.InvalidCopies(copies)
+
+
 def test_workload_environment_carries_proxy_settings():
-    env = layer_of(core.plan_workload(PROXY))["services"]["seaweedfs"]["environment"]
+    env = layer_of(workload_of())["services"]["seaweedfs"]["environment"]
     assert (env["https_proxy"], env["http_proxy"], env["no_proxy"]) == (
         "https://proxy:1",
         "http://proxy:2",
@@ -87,7 +178,7 @@ def test_workload_environment_carries_proxy_settings():
 
 def test_workload_restarts_when_the_config_changes():
     # The config hash is in the service environment, so a new config means a new layer.
-    plan = core.plan_workload(PROXY)
+    plan = workload_of()
     env = layer_of(plan)["services"]["seaweedfs"]["environment"]
     assert env["_config_hash"] == hashlib.sha512(plan.config_text.encode()).hexdigest()
 
@@ -95,7 +186,7 @@ def test_workload_restarts_when_the_config_changes():
 def test_workload_check_fails_on_the_first_failure():
     # threshold=1: otherwise a short outage never fires `check-failed`, and so never
     # `check-recovered`.
-    check = layer_of(core.plan_workload(PROXY))["checks"]["s3-online"]
+    check = layer_of(workload_of())["checks"]["s3-online"]
     assert check["threshold"] == 1
     assert check["http"]["url"] == "http://localhost:8333"
 
@@ -477,11 +568,6 @@ REFUSED = core.Unreachable(core.BucketRequest("b"), "refused")
 FORBIDDEN = core.Rejected(core.BucketRequest("b"), 403)
 
 
-def test_a_non_leader_is_not_supported_whatever_else_is_going_on():
-    state = core.unit_state(unit(leader=False, pebble=False), settlement_of(REFUSED, FORBIDDEN))
-    assert state == core.NotLeader()
-
-
 def test_no_pebble_beats_bucket_failures():
     assert core.unit_state(unit(pebble=False), settlement_of(REFUSED)) == core.WaitingForPebble()
 
@@ -526,14 +612,24 @@ def test_nothing_is_known_about_buckets_that_were_not_attempted():
     assert core.unit_state(unit(), core.NotAssessed()) == core.NotAssessed()
 
 
-def test_a_non_leader_and_missing_pebble_are_reported_even_when_buckets_were_not_attempted():
-    assert core.unit_state(unit(leader=False), core.NotAssessed()) == core.NotLeader()
+def test_missing_pebble_is_reported_even_when_buckets_were_not_attempted():
     assert core.unit_state(unit(pebble=False), core.NotAssessed()) == core.WaitingForPebble()
 
 
-def test_a_scaled_out_unit_is_blocked_before_anything_else():
-    state = core.unit_state(unit(planned_units=2, leader=False), settlement_of(FORBIDDEN))
-    assert state == core.ScaledOut()
+def test_a_non_leader_is_healthy_when_its_s3_endpoint_serves():
+    assert core.unit_state(unit(leader=False), core.Serving()) == core.Healthy()
+
+
+def test_a_non_leader_waits_for_its_s3_endpoint():
+    state = core.unit_state(unit(leader=False), core.NotServing("refused"))
+    assert state == core.NotServing("refused")
+    assert isinstance(state, core.NotServing)
+    assert state.message == "S3 endpoint unreachable: refused"
+
+
+def test_any_http_reply_means_the_s3_endpoint_serves():
+    assert core.judge_serving(core.HttpReply(503)) == core.Serving()
+    assert core.judge_serving(core.NoReply("refused")) == core.NotServing("refused")
 
 
 def test_a_failed_workload_is_reported_on_one_line():
@@ -546,8 +642,22 @@ def test_a_failed_workload_is_reported_on_one_line():
 
 def test_a_failed_workload_comes_after_the_gate():
     failure = core.WorkloadFailed("boom")
-    assert core.unit_state(unit(leader=False), failure) == core.NotLeader()
     assert core.unit_state(unit(pebble=False), failure) == core.WaitingForPebble()
+
+
+def test_more_copies_than_units_blocks_the_unit_after_the_gate_and_a_failed_workload():
+    assert core.unit_state(unit(copies=2), settlement_of()) == core.TooFewUnits(2, 1)
+    failure = core.WorkloadFailed("boom")
+    assert core.unit_state(unit(copies=2), failure) == failure
+    assert core.unit_state(unit(copies=2, pebble=False), settlement_of()) == (
+        core.WaitingForPebble()
+    )
+
+
+def test_an_invalid_copies_blocks_every_unit_whatever_the_outcome():
+    for outcome in (settlement_of(), core.Serving(), core.NotAssessed()):
+        state = core.unit_state(unit(leader=False, copies=0), outcome)
+        assert state == core.InvalidCopies(0)
 
 
 # --- Unit status ---------------------------------------------------------------------------
@@ -555,16 +665,20 @@ def test_a_failed_workload_comes_after_the_gate():
 
 def test_an_admin_is_asked_to_act_with_blocked():
     for state in (
-        core.ScaledOut(),
-        core.NotLeader(),
         core.WorkloadFailed("boom"),
+        core.InvalidCopies(0),
+        core.TooFewUnits(2, 1),
         core.BucketsRejected((FORBIDDEN,)),
     ):
         assert core.unit_status(state) == core.ShowBlocked(state.message)
 
 
 def test_a_unit_that_may_heal_by_itself_is_waiting():
-    for state in (core.WaitingForPebble(), core.WaitingForS3((REFUSED,))):
+    for state in (
+        core.WaitingForPebble(),
+        core.WaitingForS3((REFUSED,)),
+        core.NotServing("refused"),
+    ):
         assert core.unit_status(state) == core.ShowWaiting(state.message)
 
 
@@ -582,22 +696,28 @@ SHELL_HEADER = "master: localhost:9333 filer: localhost:8888\n"
 
 
 def test_shell_commands_run_in_one_session_against_the_servers_of_the_charm():
-    request = core.plan_shell("lock\n  s3.bucket.list \n\n")
+    request = core.plan_shell("lock\n  s3.bucket.list \n\n", MEMBER)
 
     assert request == core.ShellRequest(
-        argv=("/usr/bin/weed", "shell", "-master=localhost:9333", "-filer=localhost:8888"),
+        argv=(
+            "/usr/bin/weed",
+            "shell",
+            f"-master=seaweedfs-k8s-0.{DOMAIN}:9333",
+            "-filer=localhost:8888",
+        ),
         stdin="lock\ns3.bucket.list\n",
         commands=2,
+        timeout=60,
     )
 
 
 @pytest.mark.parametrize("command", ["", "  \n\t\n"])
 def test_a_blank_command_is_nothing_to_run(command):
-    assert core.plan_shell(command) == core.NothingToRun()
+    assert core.plan_shell(command, MEMBER) == core.NothingToRun()
 
 
 def shell_output(command, stdout):
-    request = core.plan_shell(command)
+    request = core.plan_shell(command, MEMBER)
     return core.report_shell(request, core.ShellRan(SHELL_HEADER + stdout, "")).output
 
 
@@ -654,7 +774,7 @@ def test_the_messages_are_what_the_commands_said_on_stderr_without_the_logging()
         ".I1130 08:16:12.600000 masterclient.go:230 master localhost:9333 connected\n"
         ".unknown command: bogus\n"
     )
-    request = core.plan_shell("bogus")
+    request = core.plan_shell("bogus", MEMBER)
 
     report = core.report_shell(request, core.ShellRan(f"{SHELL_HEADER}> > ", stderr))
 
@@ -672,3 +792,169 @@ def test_a_failed_shell_is_reported_on_one_line():
     failure = core.ShellFailed("non-zero exit code 1\nstderr=boom")
 
     assert failure.message == "weed shell failed: non-zero exit code 1 stderr=boom"
+
+
+# --- Departure -----------------------------------------------------------------------------
+
+LEAVING = core.topology(f"seaweedfs-k8s-3.{DOMAIN}", "seaweedfs-k8s")
+SHELL_ARGV = (
+    "/usr/bin/weed",
+    "shell",
+    f"-master=seaweedfs-k8s-0.{DOMAIN}:9333",
+    "-filer=localhost:8888",
+)
+
+
+def pod(n):
+    return f"seaweedfs-k8s-{n}.{DOMAIN}"
+
+
+def departing(remaining=2, pebble=True, volumes=True):
+    return core.DepartureFacts(
+        remaining_units=remaining,
+        pebble=core.Connected() if pebble else core.WaitingForPebble(),
+        has_volumes=volumes,
+    )
+
+
+def test_nothing_is_moved_when_the_application_goes_away():
+    facts = departing(remaining=0, pebble=False, volumes=True)
+    assert core.plan_departure(facts, LEAVING) == core.NothingToEvacuate()
+
+
+def test_a_departing_unit_waits_for_pebble():
+    facts = departing(pebble=False, volumes=False)
+    assert core.plan_departure(facts, LEAVING) == core.WaitingForPebble()
+
+
+def test_a_departing_unit_without_volumes_only_leaves():
+    assert core.plan_departure(departing(volumes=False), LEAVING) == core.plan_leave(LEAVING)
+
+
+def test_leaving_is_a_session_of_its_own():
+    me = f"{pod(3)}:8080"
+    assert core.plan_leave(LEAVING) == core.Leave(
+        core.ShellRequest(
+            SHELL_ARGV,
+            f"lock\nvolumeServer.state -nodes {me} -maintenanceOn\n"
+            f"volumeServer.leave -node {me} -apply\nunlock\n",
+            commands=4,
+            timeout=60,
+        )
+    )
+
+
+def test_a_departing_unit_moves_its_volumes_to_each_unit_that_stays_in_turn():
+    me = f"{pod(3)}:8080"
+    evacuate = "volumeServer.evacuate -node {me} -target {target}:8080 -skipNonMoveable -apply\n"
+    assert core.plan_departure(departing(remaining=2), LEAVING) == core.Evacuate(
+        core.ShellRequest(
+            SHELL_ARGV,
+            f"lock\nvolumeServer.state -nodes {me} -maintenanceOn\n"
+            + evacuate.format(me=me, target=pod(1))
+            + evacuate.format(me=me, target=pod(0))
+            + "unlock\n",
+            commands=5,
+            timeout=3600,
+        ),
+        remaining_units=2,
+    )
+
+
+def test_units_that_leave_together_start_on_different_units_that_stay():
+    leaving = core.topology(f"seaweedfs-k8s-4.{DOMAIN}", "seaweedfs-k8s")
+    plan = core.plan_departure(departing(remaining=3), leaving)
+    assert isinstance(plan, core.Evacuate)
+    assert re.findall(r"-target (\S+):8080", plan.request.stdin) == [pod(1), pod(2), pod(0)]
+
+
+def test_the_evacuation_says_what_it_does_and_why_it_failed():
+    plan = core.plan_departure(departing(), LEAVING)
+    assert isinstance(plan, core.Evacuate)
+    assert plan.message == "Evacuating volumes to the units that stay"
+    failed = core.SessionFailed("error: boom")
+    assert plan.failure(failed) == "Volume evacuation failed: error: boom"
+    assert core.plan_leave(LEAVING).failure(failed) == "Leaving the cluster failed: error: boom"
+
+
+def test_the_copies_are_checked_by_listing_the_volumes():
+    assert core.plan_copies_check(LEAVING) == core.ShellRequest(
+        SHELL_ARGV, "volume.list\n", commands=1, timeout=60
+    )
+
+
+def test_a_session_that_only_logged_went_through():
+    stderr = (
+        "I1130 08:16:12.522555 masterclient.go:230 master x redirected to leader\n"
+        ".I1130 08:16:12.600000 masterclient.go:230 master x connected\n"
+        "..\n"
+    )
+    assert core.judge_session(core.ShellRan(f"{SHELL_HEADER}> > ", stderr)) == core.SessionDone()
+
+
+def test_a_command_that_failed_fails_the_session():
+    ran = core.ShellRan("", ".error: boom\n.unknown command: bogus\n")
+    assert core.judge_session(ran) == core.SessionFailed("error: boom; unknown command: bogus")
+
+
+def test_a_session_that_could_not_run_fails_on_one_line():
+    failed = core.ShellFailed("non-zero exit code 1\nx")
+    assert core.judge_session(failed) == core.SessionFailed("non-zero exit code 1 x")
+
+
+def volume_list(volumes_by_pod):
+    """Return what `volume.list` prints when each pod holds the volumes of these ids."""
+    lines = [
+        "Topology volumeSizeLimit:1024 MB hdd(volume:3/20000 active:3 free:19997 remote:0)",
+        "  DataCenter DefaultDataCenter hdd(volume:3/20000 active:3 free:19997 remote:0)",
+        "    Rack DefaultRack hdd(volume:3/20000 active:3 free:19997 remote:0)",
+    ]
+    for n, ids in volumes_by_pod.items():
+        lines.append(f"      DataNode {pod(n)}:8080 hdd(volume:{len(ids)}/10000 active:0)")
+        lines.append("        Disk hdd(volume:1/10000 active:0 free:9999 remote:0)")
+        lines += [
+            f"          volume Id:{i}, Size:8, ReplicaPlacement:001, Collection:c, Version:3"
+            for i in ids
+        ]
+    return f"{SHELL_HEADER}> " + "\n".join(lines) + "\n> "
+
+
+def copies_of(volumes_by_pod, remaining=2):
+    outcome = core.ShellRan(volume_list(volumes_by_pod), "")
+    return core.judge_copies(outcome, LEAVING, remaining)
+
+
+def test_every_volume_left_is_fine_when_the_units_that_stay_hold_a_copy_of_each():
+    assert copies_of({3: (1, 2), 0: (1, 2)}) == core.AllCopied()
+    assert copies_of({3: (1, 2), 0: (1,), 1: (2,)}) == core.AllCopied()
+
+
+def test_a_unit_that_holds_no_volume_has_nothing_stranded():
+    assert copies_of({3: (), 0: (1,)}) == core.AllCopied()
+
+
+def test_volumes_only_on_units_that_leave_are_stranded():
+    # Pod 4 leaves too: its copy is no copy to count on.
+    stranded = copies_of({3: (7, 1, 3), 4: (3, 7), 0: (1,)})
+    assert stranded == core.Stranded((3, 7))
+    assert isinstance(stranded, core.Stranded)
+    assert stranded.message == (
+        "Volume evacuation failed: no unit that stays has a copy of volume 3, 7"
+    )
+
+
+def test_a_unit_the_cluster_does_not_list_is_not_known_to_hold_nothing():
+    unlisted = copies_of({0: (1,), 1: (2,)})
+    assert unlisted == core.Unlisted()
+    assert isinstance(unlisted, core.Unlisted)
+    assert unlisted.message == (
+        "Volume evacuation failed: the volume server of this unit is not in the cluster"
+    )
+
+
+def test_the_copies_check_fails_with_the_session():
+    assert core.judge_copies(core.ShellFailed("boom\nx"), LEAVING, 2) == core.SessionFailed(
+        "boom x"
+    )
+    ran = core.ShellRan(volume_list({3: (1,), 0: (1,)}), ".error: boom\n")
+    assert core.judge_copies(ran, LEAVING, 2) == core.SessionFailed("error: boom")

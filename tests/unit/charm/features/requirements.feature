@@ -4,13 +4,14 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
   way; how the charm gets there (which hook does what, the reconcile action, retries, logging,
   riding out failures) belongs in the other feature files.
 
-  Unless a scenario says otherwise: the unit is the leader and the only planned unit, pebble is
-  reachable, the bucket config option is not set, there is no relation, the S3 endpoint answers
-  and accepts every bucket, and weed version prints version 3.97. In a bucket name or a status,
-  {mimir} stands for the id of the relation named "mimir", and {bucket name rule} for the rule
-  that the charm gives for a valid bucket name. In weed shell text, a backslash followed by n
-  stands for a newline. A list of buckets that are created stands for exactly those bucket
-  creation requests, in any order.
+  Unless a scenario says otherwise: the unit is the leader of a single planned unit, on pod 0,
+  pebble is reachable, the bucket config option is not set, there is no relation, the S3
+  endpoint answers and accepts every bucket, and weed version prints version 3.97. In a bucket
+  name or a status, {mimir} stands for the id of the relation named "mimir", and {bucket name
+  rule} for the rule that the charm gives for a valid bucket name; {pod N} stands for the FQDN
+  of the pod of ordinal N. In weed shell text, a backslash followed by n stands for a newline.
+  A list of buckets that are created stands for exactly those bucket creation requests, in any
+  order.
 
   Rule: Every relation gets a bucket
 
@@ -109,47 +110,39 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       And "mimir" is given the bucket "s3-credentials-{mimir}"
       And the unit status is blocked: Invalid bucket name 'My Bucket': {bucket name rule}
 
-  Rule: One unit only
+  Rule: Every unit serves S3; the leader owns the buckets
 
-    Scenario Outline: A unit that is not the leader is blocked and idle
+    Scenario Outline: A unit that is not the leader serves S3 and leaves the buckets to the leader
       Given the unit is not the leader
       And the bucket config option is "config-bucket"
       And a relation "mimir"
       When the "<hook>" hook runs
       Then no bucket is created
       And "mimir" is given nothing
-      And the unit status is blocked: Idle: only the leader unit is active
+      And the unit status is active
 
       Examples:
         | hook           |
         | update-status  |
         | config-changed |
-        | leader-elected |
 
-    Scenario: A unit that is not the leader leaves the workload alone when pebble is ready
+    Scenario: A unit that is not the leader runs the workload once pebble is ready
       Given the unit is not the leader
+      And the unit is on pod 1
       And the bucket config option is "config-bucket"
       When the "seaweedfs-pebble-ready" hook runs
-      Then the workload is not configured
-      And the workload version is ""
-      And the S3 endpoint is not waited for
+      Then the workload is configured
+      And the workload is running
+      And the workload version is "3.97"
+      And the S3 endpoint is waited for
       And no bucket is created
+      And the unit status is active
 
-    Scenario Outline: Every unit of a scaled-out application is blocked and idle
-      Given the application has 2 planned units
-      And the unit is <leadership>
-      And the bucket config option is "config-bucket"
-      And a relation "mimir"
+    Scenario: A unit that is not the leader waits for its S3 endpoint
+      Given the unit is not the leader
+      And the S3 endpoint does not come up: "refused"
       When the "update-status" hook runs
-      Then no bucket is created
-      And the workload is not configured
-      And "mimir" is given nothing
-      And the unit status is blocked: Scaling not supported: scale to 1 unit
-
-      Examples:
-        | leadership     |
-        | the leader     |
-        | not the leader |
+      Then the unit status is waiting: S3 endpoint unreachable: refused
 
   Rule: The workload serves S3, with the proxy settings of the model
 
@@ -203,17 +196,17 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       When the admin runs the "shell" action with the command "bogus"
       Then the action returns no output and the messages "unknown command: bogus"
 
-    Scenario Outline: The shell action runs only where the workload is the charm's to run
-      Given <situation>
+    Scenario: The shell action needs pebble
+      Given pebble is not reachable
       When the admin runs the "shell" action with the command "fs.ls /buckets"
-      Then the action fails with "<reason>"
+      Then the action fails with "Waiting for Pebble"
       And nothing is run in the workload container
 
-      Examples:
-        | situation                           | reason                               |
-        | the unit is not the leader          | Idle: only the leader unit is active |
-        | the application has 2 planned units | scale to 1 unit                      |
-        | pebble is not reachable             | Waiting for Pebble                   |
+    Scenario: Any unit runs the shell action against the master on pod 0
+      Given the unit is not the leader
+      And the unit is on pod 2
+      When the admin runs the "shell" action with the command "fs.ls /buckets"
+      Then weed shell is run against the charm's master and filer
 
     Scenario: The shell action fails without a command
       When the admin runs the "shell" action with the command "  \n"
