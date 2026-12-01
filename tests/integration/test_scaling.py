@@ -61,6 +61,11 @@ def cluster_has(juju: jubilant.Juju, unit: str, what: str, number: int) -> bool:
     return bool(re.search(rf"\* {what} {number}\b", shell(juju, "cluster.ps", unit=unit)))
 
 
+def master_plan(juju: jubilant.Juju) -> str:
+    """Return the pebble plan of the workload of unit 0, which runs the master."""
+    return juju.ssh(f"{APP}/0", "/charm/bin/pebble", "plan", container="seaweedfs")
+
+
 def test_every_unit_joins_the_cluster(juju: jubilant.Juju, deployed):
     def joined() -> bool:
         kinds = ("volume servers", "filers")
@@ -91,7 +96,16 @@ def test_new_data_gets_as_many_copies_as_asked(juju: jubilant.Juju, address: str
         )
 
     juju.config(APP, {"copies": 2})
-    juju.wait(jubilant.all_active, error=jubilant.any_error)
+    # The units are active before, during and after the change: wait for the new layer, then for
+    # the hook that replans it to end, so that the next volume is created with 2 copies.
+    wait_until(
+        lambda: "-master.defaultReplication=001" in master_plan(juju),
+        "copies=2 to reach the layer of the master",
+    )
+    juju.wait(
+        lambda status: jubilant.all_active(status) and jubilant.all_agents_idle(status),
+        error=jubilant.any_error,
+    )
 
     path, body = REPLICATED
     wait_until(lambda: serves(address, "PUT", "/replicated"), "the S3 endpoint after the restart")

@@ -29,84 +29,101 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
     And "mimir" is given the endpoint "http://{pod 0}:8333"
     And the unit status is active
 
-    Scenario: A unit that leaves moves its volumes to the units that stay, then leaves the cluster
-      Given the application has 2 planned units
-      And the unit is on pod 3
-      And the evacuation moves every volume off the unit
-      When the "data-storage-detaching" hook runs
-      Then the weed shell sessions are, in order:
-        | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 1}:8080 -skipNonMoveable -apply\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 0}:8080 -skipNonMoveable -apply\nunlock\n |
-        | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 3}:8080 -apply\nunlock\n |
-      And the unit status is maintenance: Evacuating volumes to the units that stay
+  Scenario: A unit that leaves moves its volumes to the units that stay, then leaves the cluster
+    Given the application has 2 planned units
+    And the unit is on pod 3
+    And the evacuation moves every volume off the unit
+    When the "data-storage-detaching" hook runs
+    Then the weed shell sessions are, in order:
+      | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 1}:8080 -skipNonMoveable -apply\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 0}:8080 -skipNonMoveable -apply\nunlock\n |
+      | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 3}:8080 -apply\nunlock\n |
+    And the unit status is maintenance: Evacuating volumes to the units that stay
 
-    Scenario: Volumes left behind are fine when a unit that stays has a copy of each
-      Given the application has 2 planned units
-      And the unit is on pod 3
-      And the storage of the unit holds a volume
-      And weed shell prints "      DataNode {pod 3}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n      DataNode {pod 0}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n"
-      When the "data-storage-detaching" hook runs
-      Then the weed shell sessions are, in order:
-        | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 1}:8080 -skipNonMoveable -apply\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 0}:8080 -skipNonMoveable -apply\nunlock\n |
-        | volume.list\n |
-        | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 3}:8080 -apply\nunlock\n |
+  Scenario: Volumes left behind are fine when a unit that stays has a copy of each
+    Given the application has 2 planned units
+    And the unit is on pod 3
+    And the storage of the unit holds a volume
+    And weed shell prints "      DataNode {pod 3}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n      DataNode {pod 0}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n"
+    When the "data-storage-detaching" hook runs
+    Then the weed shell sessions are, in order:
+      | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 1}:8080 -skipNonMoveable -apply\nvolumeServer.evacuate -node {pod 3}:8080 -target {pod 0}:8080 -skipNonMoveable -apply\nunlock\n |
+      | volume.list\n |
+      | lock\nvolumeServer.state -nodes {pod 3}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 3}:8080 -apply\nunlock\n |
 
-    Scenario: A volume no unit that stays has a copy of keeps the unit, in error
-      Given the application has 2 planned units
-      And the unit is on pod 3
-      And the storage of the unit holds a volume
-      And weed shell prints "      DataNode {pod 3}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n      DataNode {pod 4}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n"
-      When the "data-storage-detaching" hook runs
-      Then the hook fails with "Volume evacuation failed: no unit that stays has a copy of volume 3"
-      And weed shell runs 2 sessions
+  Scenario: A volume no unit that stays has a copy of keeps the unit, in error
+    Given the application has 2 planned units
+    And the unit is on pod 3
+    And the storage of the unit holds a volume
+    And weed shell prints "      DataNode {pod 3}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n      DataNode {pod 4}:8080 hdd(volume:1/10000)\n          volume Id:3, Size:8, ReplicaPlacement:001, Collection:config-bucket, Version:3\n"
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "Volume evacuation failed: no unit that stays has a copy of volume 3"
+    And weed shell runs 2 sessions
 
-    Scenario: A unit the cluster does not list keeps its volumes, in error
-      Given the application has 2 planned units
-      And the unit is on pod 3
-      And the storage of the unit holds a volume
-      When the "data-storage-detaching" hook runs
-      Then the hook fails with "the volume server of this unit is not in the cluster"
-      And weed shell runs 2 sessions
+  Scenario: A unit the cluster does not list keeps its volumes, in error
+    Given the application has 2 planned units
+    And the unit is on pod 3
+    And the storage of the unit holds a volume
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "the volume server of this unit is not in the cluster"
+    And weed shell runs 2 sessions
 
-    Scenario: A unit without volumes only leaves the cluster
-      Given the application has 2 planned units
-      And the unit is on pod 2
-      And the storage of the unit holds no volume
-      When the "data-storage-detaching" hook runs
-      Then the weed shell sessions are, in order:
-        | lock\nvolumeServer.state -nodes {pod 2}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 2}:8080 -apply\nunlock\n |
+  Scenario: A unit without volumes only leaves the cluster
+    Given the application has 2 planned units
+    And the unit is on pod 2
+    And the storage of the unit holds no volume
+    When the "data-storage-detaching" hook runs
+    Then the weed shell sessions are, in order:
+      | lock\nvolumeServer.state -nodes {pod 2}:8080 -maintenanceOn\nvolumeServer.leave -node {pod 2}:8080 -apply\nunlock\n |
 
-    Scenario: A unit without volumes is removed even if it cannot leave the cluster
-      Given the application has 2 planned units
-      And the unit is on pod 2
-      And the storage of the unit holds no volume
-      And weed shell exits with code 1
-      When the "data-storage-detaching" hook runs
-      Then a warning matching "Leaving the cluster failed: .*exit code 1" is logged
+  Scenario: A unit without volumes is removed even if it cannot leave the cluster
+    Given the application has 2 planned units
+    And the unit is on pod 2
+    And the storage of the unit holds no volume
+    And weed shell exits with code 1
+    When the "data-storage-detaching" hook runs
+    Then a warning matching "Leaving the cluster failed: .*exit code 1" is logged
 
-    Scenario: Nothing is moved when the application goes away
-      Given the application has 0 planned units
-      And the unit is on pod 3
-      And the storage of the unit holds a volume
-      When the "data-storage-detaching" hook runs
-      Then nothing is run in the workload container
+  Scenario: Nothing is moved when the application goes away
+    Given the application has 0 planned units
+    And the unit is on pod 3
+    And the storage of the unit holds a volume
+    When the "data-storage-detaching" hook runs
+    Then nothing is run in the workload container
 
-    Scenario Outline: A unit whose volumes cannot be moved stays, in error, for Juju to retry
-      Given the application has 2 planned units
-      And the unit is on pod 2
-      And the storage of the unit holds a volume
-      And <failure>
-      When the "data-storage-detaching" hook runs
-      Then the hook fails with "<reason>"
-      And weed shell runs 1 session
+  Scenario Outline: A unit whose volumes cannot be moved stays, in error, for Juju to retry
+    Given the application has 2 planned units
+    And the unit is on pod 2
+    And the storage of the unit holds a volume
+    And <failure>
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "<reason>"
+    And weed shell runs 1 session
 
-      Examples:
-        | failure | reason |
-        | weed shell exits with code 1 | Volume evacuation failed: .*exit code 1 |
-        | weed shell says "error: failed to move volume 3 from x" on stderr | Volume evacuation failed: error: failed to move volume 3 from x |
+    Examples:
+      | failure | reason |
+      | weed shell exits with code 1 | Volume evacuation failed: .*exit code 1 |
+      | weed shell says "error: failed to move volume 3 from x" on stderr | Volume evacuation failed: error: failed to move volume 3 from x |
 
-    Scenario: A unit without pebble stays, in error, for Juju to retry
-      Given the application has 2 planned units
-      And pebble is not reachable
-      When the "data-storage-detaching" hook runs
-      Then the hook fails with "Waiting for Pebble"
-      And nothing is run in the workload container
+  Scenario: A unit without pebble stays, in error, for Juju to retry
+    Given the application has 2 planned units
+    And pebble is not reachable
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "Waiting for Pebble"
+    And nothing is run in the workload container
+
+  Scenario: A unit that leaves blocks the units that stay when the copies no longer fit
+    Given the units are peers
+    And the copies config option is 2
+    And the unit status is active
+    When the "cluster-relation-departed" hook runs
+    Then the S3 endpoint is probed, not waited for
+    And the unit status is blocked: copies=2 needs 2 units, the application has 1: writes fail until it scales up
+
+  Scenario: A unit that joins clears a block on the copies that no longer holds
+    Given the application has 2 planned units
+    And the units are peers
+    And the copies config option is 2
+    And the unit status is blocked: copies=2 needs 2 units, the application has 1: writes fail until it scales up
+    When the "cluster-relation-joined" hook runs
+    Then the S3 endpoint is probed, not waited for
+    And the unit status is active

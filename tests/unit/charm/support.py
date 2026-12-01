@@ -68,7 +68,15 @@ def with_exec(state: testing.State, command: tuple[str, ...], **changes) -> test
 
 
 def relation(state: testing.State, remote_app: str) -> testing.Relation:
-    return next(r for r in state.relations if r.remote_app_name == remote_app)
+    return next(
+        r
+        for r in state.relations
+        if isinstance(r, testing.Relation) and r.remote_app_name == remote_app
+    )
+
+
+def peers(state: testing.State) -> testing.PeerRelation:
+    return next(r for r in state.relations if isinstance(r, testing.PeerRelation))
 
 
 def expand(state: testing.State, text: str) -> str:
@@ -76,7 +84,7 @@ def expand(state: testing.State, text: str) -> str:
 
     A name in braces: `{mimir}` for the relation named mimir, `{pod 2}` for pod 2.
     """
-    names = {r.remote_app_name: r.id for r in state.relations}
+    names = {r.remote_app_name: r.id for r in state.relations if isinstance(r, testing.Relation)}
     pods = {f"pod {n}": pod_fqdn(n) for n in range(8)}
     return text.format_map({"bucket name rule": BUCKET_NAME_RULE, **pods, **names})
 
@@ -92,6 +100,10 @@ def hook_event(
     match hook:
         case "data-storage-detaching":
             return ctx.on.storage_detaching(state.get_storage("data"))
+        case "cluster-relation-joined":
+            return ctx.on.relation_joined(peers(state), remote_unit=1)
+        case "cluster-relation-departed":
+            return ctx.on.relation_departed(peers(state), remote_unit=1, departing_unit=1)
         case "seaweedfs-pebble-ready":
             return ctx.on.pebble_ready(seaweedfs)
         case "seaweedfs-pebble-check-failed":

@@ -100,8 +100,9 @@ config:
 
         With 1, each piece of data is on one unit only: adding units adds space, and a unit whose
         storage is lost takes its data with it. With 2 or 3, every write goes to that many units
-        and succeeds only once all of them have it. Reads go on with a unit down; writes too, as
-        long as more units than copies are up.
+        and succeeds only once all of them have it. Reads go on with a unit down, and so do writes
+        while at least that many units are up: with a unit down, only if the application has more
+        units than copies.
 
         It applies to all the data, not only to what is written next: within about 17 minutes of a
         change, the master gives every volume this number of copies, adding or removing copies,
@@ -166,3 +167,9 @@ resources:
 provides:
   s3-credentials:
     interface: s3
+
+# Carries no data: it only makes Juju tell the units when a unit joins or leaves, as whether the
+# copies fit depends on the number of units.
+peers:
+  cluster:
+    interface: seaweedfs_peers

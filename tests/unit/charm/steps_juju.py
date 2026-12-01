@@ -38,6 +38,12 @@ def given_a_relation(state, name, bucket):
     return dataclasses.replace(state, relations=[*state.relations, related])
 
 
+@given("the units are peers", target_fixture="state")
+def given_the_units_are_peers(state):
+    peer = testing.PeerRelation("cluster", peers_data={1: {}})
+    return dataclasses.replace(state, relations=[*state.relations, peer])
+
+
 @given(parsers.re(r"the unit is (?P<negation>not )?the leader"), target_fixture="state")
 def given_the_unit_is_the_leader(state, negation):
     return dataclasses.replace(state, leader=negation is None)

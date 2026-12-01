@@ -99,7 +99,9 @@ class SeaweedfsK8S(ops.CharmBase):
             ):
                 self._reconcile(core.ReconcileAll())
             # The buckets and relation data are cheap and idempotent: reconcile them on the
-            # events that may change what they should be, and periodically.
+            # events that may change what they should be, and periodically. A unit that joins or
+            # leaves (`cluster`, a peer relation without data) changes whether the copies fit,
+            # which the status shows.
             case JujuContext(
                 hook_name=(
                     "update-status"
@@ -108,6 +110,8 @@ class SeaweedfsK8S(ops.CharmBase):
                     | "s3-credentials-relation-created"
                     | "s3-credentials-relation-changed"
                     | "s3-credentials-relation-broken"
+                    | "cluster-relation-joined"
+                    | "cluster-relation-departed"
                 )
             ):
                 self._reconcile(core.ReconcileBuckets())

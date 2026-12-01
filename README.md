@@ -70,6 +70,8 @@ that stay.
 - Every other unit runs a volume server, a filer and the S3 gateway, and reports to the master on
   unit 0.
 - The leader, whichever unit it is, creates the buckets and writes the relation data.
+- The units are peers on the `cluster` relation, which carries no data: when a unit joins or
+  leaves, the others check again that the copies fit, and show it in their status.
 
 Unit 0 cannot be removed on its own: Juju removes the highest units first.
 
@@ -134,10 +136,11 @@ copy of it yet, starting with the unit `<its number> mod <units left>`. It then 
 volume it still holds has a copy on a unit that stays, and leaves the cluster. Copies that were
 lost along the way come back through the repair of the copies.
 
-If anything fails, the unit stays in error with the reason in its status, and Juju retries the
-hook, which goes on with the volumes that are left. `juju resolve --no-retry swfs/N` gives up
-and loses the volumes of that unit that have no other copy. Removing the whole application moves
-nothing.
+If anything fails, the hook fails: the unit shows `error` with
+`hook failed: "data-storage-detaching"`, the reason is logged at ERROR level
+(`juju debug-log --include swfs/N --level ERROR`), and Juju retries the hook, which goes on with
+the volumes that are left. `juju resolve --no-retry swfs/N` gives up and loses the volumes of that
+unit that have no other copy. Removing the whole application moves nothing.
 
 To move the volumes of a unit by hand, before a scale-down, or to unstick a unit whose targets
 are full:
