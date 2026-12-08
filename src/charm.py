@@ -113,16 +113,15 @@ class SeaweedfsK8S(ops.CharmBase):
         """Reconcile everything, regardless of the triggering event."""
         self._reconcile(core.ReconcileAll())
 
-        state = self._unit_state()
-        match state:
-            case core.Healthy():
-                # A unit that does not own the buckets has settled none: nothing to report.
-                if isinstance(self._outcome, core.Settlement):
-                    event.set_results({"buckets": ", ".join(self._outcome.buckets)})
-            case core.NotAssessed():
-                pass  # nothing was attempted, so there is nothing to report
-            case _:
-                event.fail(state.message)
+        match core.action_result(self._unit_state(), self._outcome):
+            case core.ReportBuckets(buckets=buckets):
+                event.set_results({"buckets": ", ".join(buckets)})
+            case core.FailAction(message=message):
+                event.fail(message)
+            case core.NothingToReport():
+                pass
+            case other:
+                assert_never(other)
 
     def _on_shell_action(self, event: ops.ActionEvent):
         """Run `weed shell` commands in the workload container, and return what they printed."""
@@ -173,9 +172,8 @@ class SeaweedfsK8S(ops.CharmBase):
     def _on_data_storage_detaching(self):
         """Move the volumes of the unit to the units that stay, then leave the cluster."""
         facts = core.DepartureFacts(
-            remaining_units=self.app.planned_units(),
-            pebble=self._unit_facts.pebble,
-            files=self._fetch_storage_files(),
+            remaining_units=self._unit_facts.planned_units,
+            storage=self._fetch_storage(),
         )
         match core.plan_departure(facts, self._topology):
             case core.NothingToEvacuate():
@@ -191,9 +189,12 @@ class SeaweedfsK8S(ops.CharmBase):
             case other:
                 assert_never(other)
 
-    def _fetch_storage_files(self) -> core.StorageFiles:
+    def _fetch_storage(self) -> core.Storage:
         if isinstance(self._unit_facts.pebble, core.WaitingForPebble):
-            return core.StorageFiles(volumes=False, ec_shards=False)
+            return core.UnknownStorage()
+        return self._fetch_storage_files()
+
+    def _fetch_storage_files(self) -> core.StorageFiles:
         return core.StorageFiles(
             volumes=bool(
                 self._container.list_files(core.STORAGE_PATH, pattern=core.VOLUME_FILES)

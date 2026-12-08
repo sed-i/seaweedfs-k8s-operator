@@ -1081,6 +1081,49 @@ def unit_status(state: UnitState) -> UnitStatus:
 
 
 # ---------------------------------------------------------------------------------------------
+# Reconcile action: what it reports
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReportBuckets:
+    """The reconcile action reports the buckets that exist."""
+
+    buckets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FailAction:
+    """The reconcile action fails with this message."""
+
+    message: str
+
+
+@dataclass(frozen=True)
+class NothingToReport:
+    """The reconcile action reports nothing."""
+
+
+ActionResult = ReportBuckets | FailAction | NothingToReport
+
+
+def action_result(state: UnitState, outcome: HookOutcome) -> ActionResult:
+    """Return what the reconcile action reports for the state and outcome of the hook.
+
+    A unit that owns no buckets has settled none, so it reports nothing even when healthy.
+    """
+    match state:
+        case Healthy():
+            if isinstance(outcome, Settlement):
+                return ReportBuckets(outcome.buckets)
+            return NothingToReport()
+        case NotAssessed():
+            return NothingToReport()
+        case _:
+            return FailAction(state.message)
+
+
+# ---------------------------------------------------------------------------------------------
 # Weed shell
 # ---------------------------------------------------------------------------------------------
 
@@ -1262,12 +1305,19 @@ class StorageFiles:
 
 
 @dataclass(frozen=True)
+class UnknownStorage:
+    """The workload container is not reachable: what the storage holds is unknown."""
+
+
+Storage = StorageFiles | UnknownStorage
+
+
+@dataclass(frozen=True)
 class DepartureFacts:
     """What is known about the unit that is being removed."""
 
     remaining_units: int  # the planned units: those that stay
-    pebble: PebbleConnection
-    files: StorageFiles  # what the storage holds; empty if pebble is not reachable
+    storage: Storage  # what the storage holds; unknown if pebble is not reachable
 
 
 @dataclass(frozen=True)
@@ -1416,9 +1466,10 @@ def plan_departure(
         return NothingToEvacuate()
     if topology.ordinal < remaining:
         return UnitStays(topology.ordinal, remaining)
-    if isinstance(facts.pebble, WaitingForPebble):
-        return facts.pebble
-    if not facts.files.any:
+    storage = facts.storage
+    if isinstance(storage, UnknownStorage):
+        return WaitingForPebble()
+    if not storage.any:
         return plan_leave(topology)
 
     me = _volume_server(topology, topology.ordinal)

@@ -862,6 +862,28 @@ def test_the_status_is_kept_when_nothing_new_is_known():
     assert core.unit_status(core.NotAssessed()) == core.KeepStatus()
 
 
+# --- Reconcile action ----------------------------------------------------------------------
+
+
+def test_a_healthy_reconcile_reports_the_buckets_it_settled():
+    settlement = core.Settlement(publications=(), failures=(), buckets=("a", "b"))
+
+    assert core.action_result(core.Healthy(), settlement) == core.ReportBuckets(("a", "b"))
+
+
+def test_a_healthy_reconcile_that_settled_nothing_reports_nothing():
+    assert core.action_result(core.Healthy(), core.Serving()) == core.NothingToReport()
+    assert core.action_result(core.NotAssessed(), core.NotAssessed()) == core.NothingToReport()
+
+
+def test_a_failed_reconcile_action_reports_the_state_message():
+    state = core.WorkloadFailed("boom")
+
+    assert core.action_result(state, state) == core.FailAction(
+        "Workload failed to start: boom"
+    )
+
+
 # --- Weed shell ----------------------------------------------------------------------------
 
 SHELL_HEADER = "master: localhost:9333 filer: localhost:8888\n"
@@ -982,11 +1004,12 @@ def pod(n):
 
 
 def departing(remaining=2, pebble=True, volumes=True, ec_shards=False):
-    return core.DepartureFacts(
-        remaining_units=remaining,
-        pebble=core.Connected() if pebble else core.WaitingForPebble(),
-        files=core.StorageFiles(volumes=volumes, ec_shards=ec_shards),
+    storage = (
+        core.StorageFiles(volumes=volumes, ec_shards=ec_shards)
+        if pebble
+        else core.UnknownStorage()
     )
+    return core.DepartureFacts(remaining_units=remaining, storage=storage)
 
 
 def test_nothing_is_moved_when_the_application_goes_away():
