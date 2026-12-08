@@ -351,13 +351,16 @@ class SeaweedfsK8S(ops.CharmBase):
             case other:
                 assert_never(other)
 
-        if isinstance(answer, core.WorkloadFailed):
-            self._outcome = answer
-        elif owns_buckets:
-            settlement = self._reconcile_buckets(answer)
-            self._outcome = core.after_settling(answer, settlement)
-        else:
-            self._outcome = core.judge_serving(answer)
+        match core.ready_step(owns_buckets, answer):
+            case core.AttemptBuckets(answer=answer):
+                settlement = self._reconcile_buckets(answer)
+                self._outcome = core.after_settling(answer, settlement)
+            case core.JudgeServing(answer=answer):
+                self._outcome = core.judge_serving(answer)
+            case core.WorkloadFailed() as failed:
+                self._outcome = failed
+            case other:
+                assert_never(other)
 
     def _configure_workload(self) -> core.S3Response | core.WorkloadFailed:
         """Apply the workload step: configure it, or keep it as the copies option says."""

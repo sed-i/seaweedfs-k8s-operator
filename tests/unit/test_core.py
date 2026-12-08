@@ -771,6 +771,25 @@ def test_bucket_failures_win_over_the_endpoint_status():
     assert core.after_settling(core.HttpReply(500), settlement) == settlement
 
 
+def test_a_failed_workload_is_the_ready_step_whatever_the_unit_owns():
+    failure = core.WorkloadFailed("boom")
+
+    assert core.ready_step(True, failure) == failure
+    assert core.ready_step(False, failure) == failure
+
+
+def test_a_unit_that_owns_the_buckets_attempts_them_after_the_workload_answers():
+    answer = core.HttpReply(200)
+
+    assert core.ready_step(True, answer) == core.AttemptBuckets(answer)
+
+
+def test_a_unit_that_owns_no_buckets_only_judges_serving():
+    answer = core.HttpReply(500)
+
+    assert core.ready_step(False, answer) == core.JudgeServing(answer)
+
+
 def test_a_failed_workload_is_reported_on_one_line():
     failure = core.WorkloadFailed("cannot perform the following tasks:\n- Start service")
     assert core.unit_state(unit(), failure) == failure

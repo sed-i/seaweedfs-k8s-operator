@@ -981,6 +981,36 @@ def after_settling(answer: S3Response, settlement: Settlement) -> Settlement | N
             assert_never(other)
 
 
+@dataclass(frozen=True)
+class AttemptBuckets:
+    """The unit owns the buckets: attempt them, then settle what the endpoint answered."""
+
+    answer: S3Response
+
+
+@dataclass(frozen=True)
+class JudgeServing:
+    """The unit owns no buckets: only judge whether its endpoint serves."""
+
+    answer: S3Response
+
+
+ReadyStep = WorkloadFailed | AttemptBuckets | JudgeServing
+
+
+def ready_step(owns_buckets: bool, answer: S3Response | WorkloadFailed) -> ReadyStep:
+    """Return what to do with the answer of the workload step.
+
+    Only the leader owns the buckets and the relation data, so only it attempts the buckets. A
+    workload that did not start is reported as it is, whatever the unit owns.
+    """
+    if isinstance(answer, WorkloadFailed):
+        return answer
+    if owns_buckets:
+        return AttemptBuckets(answer)
+    return JudgeServing(answer)
+
+
 HookOutcome = Settlement | WorkloadFailed | NotAssessed | Serving | NotServing
 UnitState = (
     WaitingForPebble
