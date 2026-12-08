@@ -31,11 +31,11 @@ Feature: The copies option decides how many units hold each volume
     Then the workload command does not have "-master.defaultReplication=002"
     And the workload has no environment variable "WEED_MASTER_MAINTENANCE_SCRIPTS"
 
-  Scenario: More copies than units blocks the unit, and the copies are still asked for
+  Scenario: More copies than planned units blocks the unit, and the copies are still asked for
     Given the copies config option is 2
     When the "seaweedfs-pebble-ready" hook runs
     Then the workload command has "-master.defaultReplication=001"
-    And the unit status is blocked: copies=2 needs 2 units, the application has 1: writes fail until it scales up
+    And the unit status is blocked: copies=2 needs 2 units, the application is planned for 1: writes may fail until the units join
 
   Scenario Outline: An invalid number of copies blocks the unit and leaves the master as it is
     Given the copies config option is <copies>

@@ -76,12 +76,13 @@ def test_the_copies_fit_when_there_are_enough_units():
     assert core.check_copies(3, 5) == core.CopiesOk()
 
 
-def test_more_copies_than_units_cannot_be_kept():
+def test_more_copies_than_planned_units_cannot_be_kept():
     state = core.check_copies(2, 1)
     assert state == core.TooFewUnits(2, 1)
     assert isinstance(state, core.TooFewUnits)
     assert state.message == (
-        "copies=2 needs 2 units, the application has 1: writes fail until it scales up"
+        "copies=2 needs 2 units, the application is planned for 1: "
+        "writes may fail until the units join"
     )
 
 
@@ -172,8 +173,20 @@ def test_workload_environment_carries_proxy_settings():
     assert (env["https_proxy"], env["http_proxy"], env["no_proxy"]) == (
         "https://proxy:1",
         "http://proxy:2",
-        "a,b",
+        f"a,b,.{MASTER.domain}",
     )
+
+
+def test_the_workload_no_proxy_adds_the_cluster_domain_without_model_entries():
+    proxy = core.ProxyEnv(https="", http="", no_proxy="")
+    env = layer_of(core.plan_workload(proxy, MASTER, 1))["services"]["seaweedfs"]["environment"]
+    assert env["no_proxy"] == f".{MASTER.domain}"
+
+
+def test_the_workload_no_proxy_does_not_repeat_the_cluster_domain():
+    proxy = core.ProxyEnv(https="", http="", no_proxy=f".{MASTER.domain},a")
+    env = layer_of(core.plan_workload(proxy, MASTER, 1))["services"]["seaweedfs"]["environment"]
+    assert env["no_proxy"] == f".{MASTER.domain},a"
 
 
 def test_workload_restarts_when_the_config_changes():
@@ -228,9 +241,13 @@ def make_facts(**overrides):
     return core.BucketFacts(**facts)
 
 
-def relation(id, active=True, requested=""):
+def relation(id, active=True, requested="", published=""):
     return core.RelationFact(
-        id=id, name="s3-credentials", active=active, requested_bucket=requested
+        id=id,
+        name="s3-credentials",
+        active=active,
+        requested_bucket=requested,
+        published_bucket=published,
     )
 
 
@@ -348,12 +365,16 @@ def test_invalid_requested_bucket_names_are_not_planned(name):
     assert plan.invalid == (core.InvalidName(name),)
 
 
-def test_an_invalid_requested_name_does_not_stand_in_the_way_of_the_config_bucket():
+def test_an_invalid_requested_name_is_ignored_when_the_config_bucket_is_set():
     plan = core.plan_buckets(
         make_facts(config_bucket="mine", relations=(relation(1, requested="My Bucket"),))
     )
+
     assert published(plan) == [(1, "mine")]
-    assert plan.invalid == (core.InvalidName("My Bucket"),)
+    assert plan.invalid == ()
+    assert plan.ignored == (core.IgnoredName(1, "My Bucket"),)
+    assert "bucket config option is set and takes precedence" in plan.ignored[0].message
+    assert "My Bucket" in plan.ignored[0].message
 
 
 def test_invalid_name_says_what_is_wrong():
@@ -408,18 +429,23 @@ def test_failures_say_what_went_wrong():
 # --- Settling a batch of attempts ----------------------------------------------------------
 
 
-def plan_of(*requests, publications=(), invalid=()):
-    return core.BucketPlan(requests=requests, publications=publications, invalid=invalid)
+def plan_of(*requests, publications=(), invalid=(), config_bucket=None):
+    return core.BucketPlan(
+        requests=requests,
+        publications=publications,
+        invalid=invalid,
+        config_bucket=config_bucket,
+    )
 
 
-def publication(id, bucket=None):
+def publication(id, bucket=None, previous=""):
     credentials = core.S3Credentials(
         endpoint="http://swfs-0.svc:8333",
         access_key="a",
         secret_key="s",
         bucket=bucket or f"s3-credentials-{id}",
     )
-    return core.Publication(id, credentials)
+    return core.Publication(id, credentials, previous)
 
 
 def request(name):
@@ -472,6 +498,42 @@ def test_settle_does_not_publish_for_a_bucket_that_failed():
     assert settlement.publications == (publication(2),)
     assert settlement.buckets == ("s3-credentials-2",)
     assert settlement.failures == (core.Unreachable(one, "refused"),)
+    assert settlement.in_effect == ""
+
+
+def test_a_failed_config_bucket_says_the_previous_buckets_are_in_effect():
+    new = request("new")
+    settlement = core.settle(
+        plan_of(
+            new,
+            publications=(publication(1, bucket="new", previous="old"),),
+            config_bucket="new",
+        ),
+        (core.Attempt(new, core.HttpReply(403)),),
+    )
+
+    assert settlement.publications == ()
+    assert settlement.in_effect == (
+        "the config bucket 'new' is not in effect; "
+        "the relations still use their previous buckets"
+    )
+    assert core.unit_state(unit(), settlement).message == (
+        "Cannot create bucket 'new': HTTP 403; the config bucket 'new' is not in effect; "
+        "the relations still use their previous buckets"
+    )
+
+
+def test_a_failed_requested_bucket_says_the_previous_buckets_are_in_effect():
+    new = request("new")
+    settlement = core.settle(
+        plan_of(new, publications=(publication(1, bucket="new", previous="old"),)),
+        (core.Attempt(new, core.HttpReply(503)),),
+    )
+
+    assert settlement.in_effect == "the relations still use their previous buckets"
+    assert core.unit_state(unit(), settlement).message == (
+        "Cannot create bucket 'new': HTTP 503; the relations still use their previous buckets"
+    )
 
 
 def test_settle_lets_a_later_attempt_replace_an_earlier_one():
@@ -627,9 +689,38 @@ def test_a_non_leader_waits_for_its_s3_endpoint():
     assert state.message == "S3 endpoint unreachable: refused"
 
 
-def test_any_http_reply_means_the_s3_endpoint_serves():
-    assert core.judge_serving(core.HttpReply(503)) == core.Serving()
-    assert core.judge_serving(core.NoReply("refused")) == core.NotServing("refused")
+def test_a_2xx_or_3xx_reply_means_the_s3_endpoint_serves():
+    assert core.judge_serving(core.HttpReply(200)) == core.Serving()
+    assert core.judge_serving(core.HttpReply(302)) == core.Serving()
+
+
+def test_an_http_error_reply_means_the_s3_endpoint_does_not_serve():
+    state = core.judge_serving(core.HttpReply(503))
+    assert state == core.NotServing("HTTP 503", unreachable=False)
+    assert state.message == "S3 endpoint not serving: HTTP 503"
+
+
+def test_an_unreachable_s3_endpoint_is_waited_for():
+    state = core.judge_serving(core.NoReply("refused"))
+    assert state == core.NotServing("refused")
+    assert state.message == "S3 endpoint unreachable: refused"
+
+
+def test_a_settled_endpoint_still_has_to_serve():
+    settlement = settlement_of()
+
+    assert core.after_settling(core.HttpReply(200), settlement) == settlement
+    assert core.after_settling(core.HttpReply(500), settlement) == core.NotServing(
+        "HTTP 500", unreachable=False
+    )
+    assert core.after_settling(core.NoReply("refused"), settlement) == core.NotServing(
+        "refused"
+    )
+
+
+def test_bucket_failures_win_over_the_endpoint_status():
+    settlement = settlement_of(FORBIDDEN)
+    assert core.after_settling(core.HttpReply(500), settlement) == settlement
 
 
 def test_a_failed_workload_is_reported_on_one_line():
@@ -645,7 +736,34 @@ def test_a_failed_workload_comes_after_the_gate():
     assert core.unit_state(unit(pebble=False), failure) == core.WaitingForPebble()
 
 
-def test_more_copies_than_units_blocks_the_unit_after_the_gate_and_a_failed_workload():
+def test_a_stored_workload_failure_is_shown_until_a_reconcile_replaces_it():
+    stored = "replan failed: - exited quickly (run reconcile to retry)"
+    for outcome in (
+        core.Serving(),
+        core.NotServing("refused"),
+        core.NotAssessed(),
+        settlement_of(),
+    ):
+        state = core.unit_state(unit(), outcome, stored)
+        assert state == core.WorkloadFailed(stored)
+        assert state.message == (
+            "Workload failed to start: replan failed: - exited quickly (run reconcile to retry)"
+        )
+
+
+def test_a_stored_workload_failure_comes_after_the_gate_and_the_copies_check():
+    assert core.unit_state(unit(pebble=False), core.NotAssessed(), "boom") == (
+        core.WaitingForPebble()
+    )
+    assert core.unit_state(unit(copies=2), core.NotAssessed(), "boom") == core.TooFewUnits(2, 1)
+
+
+def test_a_fresh_workload_failure_wins_over_a_stored_one():
+    fresh = core.WorkloadFailed("fresh")
+    assert core.unit_state(unit(), fresh, "stored") == fresh
+
+
+def test_more_copies_than_planned_units_blocks_the_unit_after_the_gate_and_a_failed_workload():
     assert core.unit_state(unit(copies=2), settlement_of()) == core.TooFewUnits(2, 1)
     failure = core.WorkloadFailed("boom")
     assert core.unit_state(unit(copies=2), failure) == failure
@@ -809,17 +927,32 @@ def pod(n):
     return f"seaweedfs-k8s-{n}.{DOMAIN}"
 
 
-def departing(remaining=2, pebble=True, volumes=True):
+def departing(remaining=2, pebble=True, volumes=True, ec_shards=False):
     return core.DepartureFacts(
         remaining_units=remaining,
         pebble=core.Connected() if pebble else core.WaitingForPebble(),
-        has_volumes=volumes,
+        files=core.StorageFiles(volumes=volumes, ec_shards=ec_shards),
     )
 
 
 def test_nothing_is_moved_when_the_application_goes_away():
     facts = departing(remaining=0, pebble=False, volumes=True)
     assert core.plan_departure(facts, LEAVING) == core.NothingToEvacuate()
+
+
+def test_a_unit_that_stays_is_not_a_departure():
+    staying = core.topology(f"seaweedfs-k8s-1.{DOMAIN}", "seaweedfs-k8s")
+
+    plan = core.plan_departure(departing(remaining=2), staying)
+
+    assert plan == core.UnitStays(1, 2)
+    assert "not one of the highest units" in plan.message
+
+
+def test_the_first_unit_above_the_planned_count_is_a_departure():
+    leaving = core.topology(f"seaweedfs-k8s-2.{DOMAIN}", "seaweedfs-k8s")
+
+    assert isinstance(core.plan_departure(departing(remaining=2), leaving), core.Evacuate)
 
 
 def test_a_departing_unit_waits_for_pebble():
@@ -829,6 +962,11 @@ def test_a_departing_unit_waits_for_pebble():
 
 def test_a_departing_unit_without_volumes_only_leaves():
     assert core.plan_departure(departing(volumes=False), LEAVING) == core.plan_leave(LEAVING)
+
+
+def test_a_departing_unit_with_only_ec_shards_evacuates():
+    plan = core.plan_departure(departing(volumes=False, ec_shards=True), LEAVING)
+    assert isinstance(plan, core.Evacuate)
 
 
 def test_leaving_is_a_session_of_its_own():
@@ -875,6 +1013,23 @@ def test_the_evacuation_says_what_it_does_and_why_it_failed():
     failed = core.SessionFailed("error: boom")
     assert plan.failure(failed) == "Volume evacuation failed: error: boom"
     assert core.plan_leave(LEAVING).failure(failed) == "Leaving the cluster failed: error: boom"
+
+
+def test_no_ec_shard_left_is_nothing_to_report():
+    files = core.StorageFiles(volumes=True, ec_shards=False)
+
+    assert core.judge_ec_shards(files) == core.NoEcShards()
+
+
+def test_ec_shards_left_behind_say_what_to_do():
+    files = core.StorageFiles(volumes=False, ec_shards=True)
+
+    remain = core.judge_ec_shards(files)
+
+    assert remain == core.EcShardsRemain()
+    assert remain.message == "Volume evacuation failed: EC shards remain on the unit"
+    assert "ec.balance -apply" in remain.hint
+    assert "ec.shard.unmount" in remain.hint
 
 
 def test_the_copies_are_checked_by_listing_the_volumes():

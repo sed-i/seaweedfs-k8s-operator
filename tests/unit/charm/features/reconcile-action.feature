@@ -23,6 +23,13 @@ Feature: The reconcile action recreates the world
     When the admin runs the "reconcile" action
     Then the buckets are created once the S3 endpoint answers
 
+  Scenario: The reconcile action clears a workload that failed to start
+    Given the bucket config option is "config-bucket"
+    And the "seaweedfs-pebble-ready" hook has run while the workload failed to start
+    When the admin runs the "reconcile" action
+    Then the action reports the buckets "config-bucket"
+    And the unit status is active
+
   Scenario: The reconcile action restores what an admin did to the workload
     Given the bucket config option is "config-bucket"
     And the "seaweedfs-pebble-ready" hook has run

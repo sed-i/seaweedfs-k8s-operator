@@ -38,6 +38,22 @@ def given_a_relation(state, name, bucket):
     return dataclasses.replace(state, relations=[*state.relations, related])
 
 
+@given(
+    parsers.parse('the relation "{remote_app}" was given the bucket "{bucket}"'),
+    target_fixture="state",
+)
+def given_the_relation_was_given_the_bucket(state, remote_app, bucket):
+    related = relation(state, remote_app)
+    local_app_data = {**related.local_app_data, "bucket": bucket}
+    return dataclasses.replace(
+        state,
+        relations=[
+            dataclasses.replace(rel, local_app_data=local_app_data) if rel is related else rel
+            for rel in state.relations
+        ],
+    )
+
+
 @given("the units are peers", target_fixture="state")
 def given_the_units_are_peers(state):
     peer = testing.PeerRelation("cluster", peers_data={1: {}})

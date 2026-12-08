@@ -78,7 +78,7 @@ class UnitFacts:
 
     leadership: Leadership
     pebble: PebbleConnection
-    planned_units: int  # how many units the application is scaled to
+    planned_units: int  # planned units, pending included: the copies fit is goal-state
     copies: int  # the copies config option, as set
 
 
@@ -194,17 +194,21 @@ class InvalidCopies:
 
 @dataclass(frozen=True)
 class TooFewUnits:
-    """More copies than units: the master still asks for them, so writes fail until scaled up."""
+    """More copies than planned units: the master still asks for them.
+
+    The planned units include pending ones, so this is a goal-state warning: writes may fail
+    until the units have joined.
+    """
 
     copies: int
-    units: int
+    planned_units: int
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
         return (
-            f"copies={self.copies} needs {self.copies} units, the application has {self.units}: "
-            "writes fail until it scales up"
+            f"copies={self.copies} needs {self.copies} units, the application is planned for "
+            f"{self.planned_units}: writes may fail until the units join"
         )
 
 
@@ -213,7 +217,11 @@ def _is_valid_copies(copies: int) -> bool:
 
 
 def check_copies(copies: int, planned_units: int) -> CopiesOk | InvalidCopies | TooFewUnits:
-    """Return whether the cluster can keep this many copies, with this many units."""
+    """Return whether the plan can keep this many copies, with this many planned units.
+
+    The planned units include pending ones, as `Application.planned_units` documents, so this is
+    a goal-state, not what the cluster serves right now.
+    """
     if not _is_valid_copies(copies):
         return InvalidCopies(copies)
     if copies > planned_units:
@@ -314,7 +322,7 @@ def _environment(
         "_config_hash": config_hash,  # Restarts the service via pebble replan
         "https_proxy": proxy.https,
         "http_proxy": proxy.http,
-        "no_proxy": proxy.no_proxy,
+        "no_proxy": _no_proxy(proxy, topology),
         "WEED_MASTER_VOLUME_GROWTH_COPY_OTHER": "1",
         "WEED_MASTER_VOLUME_GROWTH_COPY_1": "1",
         "WEED_MASTER_VOLUME_GROWTH_COPY_2": "1",
@@ -324,6 +332,15 @@ def _environment(
         # On the master only, so that a change of `copies` restarts pod 0 alone.
         environment["WEED_MASTER_MAINTENANCE_SCRIPTS"] = _maintenance_script(copies)
     return environment
+
+
+def _no_proxy(proxy: ProxyEnv, topology: Topology) -> str:
+    """Return the model's no_proxy plus the cluster's domain for the workload's internal calls."""
+    entries = [entry.strip() for entry in proxy.no_proxy.split(",") if entry.strip()]
+    domain = topology.domain
+    if domain and not any(entry.lstrip(".") == domain for entry in entries):
+        entries.append(f".{domain}")
+    return ",".join(entries)
 
 
 def _layer(config_hash: str, proxy: ProxyEnv, topology: Topology, copies: int) -> dict[str, Any]:
@@ -405,6 +422,7 @@ class RelationFact:
     name: str
     active: bool  # False while the relation is being broken: still listed, but going away
     requested_bucket: str  # what the requirer asks for; empty if it has not asked (yet)
+    published_bucket: str = ""  # the bucket in our app data; empty if not published yet
 
 
 @dataclass(frozen=True)
@@ -439,6 +457,7 @@ class Publication:
 
     relation_id: int
     credentials: S3Credentials
+    previous_bucket: str = ""  # what the relation data holds now, if anything
 
 
 _BUCKET_NAME_RULE = (
@@ -468,12 +487,30 @@ class InvalidName:
 
 
 @dataclass(frozen=True)
+class IgnoredName:
+    """A requirer asks for an invalid bucket, but the `bucket` config option takes precedence."""
+
+    relation_id: int
+    name: str
+
+    @property
+    def message(self) -> str:
+        """Return the text to log."""
+        return (
+            f"Ignoring invalid bucket name {self.name!r} from relation {self.relation_id}: "
+            "the bucket config option is set and takes precedence"
+        )
+
+
+@dataclass(frozen=True)
 class BucketPlan:
     """The buckets to create, the relation data to publish, and the names that are invalid."""
 
     requests: tuple[BucketRequest, ...]
     publications: tuple[Publication, ...]  # for the buckets to be created, once they exist
     invalid: tuple[InvalidName, ...]
+    ignored: tuple[IgnoredName, ...] = ()  # invalid requests, overridden by the config option
+    config_bucket: str | None = None  # set when valid, and therefore in effect
 
 
 def plan_buckets(facts: BucketFacts) -> BucketPlan:
@@ -484,9 +521,14 @@ def plan_buckets(facts: BucketFacts) -> BucketPlan:
     asks for; one named after the relation. All of them are created, each once, whatever the
     number of reasons to: a requirer that is published another bucket still gets the one it asked
     for, and the one named after its relation.
+
+    An invalid name the requirer asks for is a failure only when no config bucket is set. With
+    one, the config bucket is what the relation gets, so the invalid request is ignored and
+    logged instead.
     """
     names: dict[str, None] = {}  # in order of appearance, without repeats
     invalid: list[InvalidName] = []
+    ignored: list[IgnoredName] = []
 
     config = facts.config_bucket
     if config is not None:
@@ -506,7 +548,11 @@ def plan_buckets(facts: BucketFacts) -> BucketPlan:
         if requested and _is_valid(requested):
             names[requested] = None
         elif requested:
-            invalid.append(InvalidName(requested))
+            if config is not None:
+                # The config bucket is what the relation gets, so the invalid request is moot.
+                ignored.append(IgnoredName(relation.id, requested))
+            else:
+                invalid.append(InvalidName(requested))
             requested = ""
         credentials = S3Credentials(
             endpoint=f"http://{facts.endpoint_host}:{S3_PORT}",
@@ -514,9 +560,15 @@ def plan_buckets(facts: BucketFacts) -> BucketPlan:
             secret_key="placeholder",
             bucket=config or requested or derived,
         )
-        publications.append(Publication(relation.id, credentials))
+        publications.append(
+            Publication(relation.id, credentials, relation.published_bucket)
+        )
     return BucketPlan(
-        tuple(BucketRequest(name) for name in names), tuple(publications), tuple(invalid)
+        requests=tuple(BucketRequest(name) for name in names),
+        publications=tuple(publications),
+        invalid=tuple(invalid),
+        ignored=tuple(ignored),
+        config_bucket=config,
     )
 
 
@@ -625,6 +677,30 @@ class Settlement:
     publications: tuple[Publication, ...]  # those whose bucket exists
     failures: tuple[BucketFailure, ...]
     buckets: tuple[str, ...]  # the names of the buckets that exist
+    in_effect: str = ""  # what the relations keep using when their new bucket failed
+
+
+def _in_effect(plan: BucketPlan, existing: tuple[str, ...]) -> str:
+    """Return what the relations keep using when a bucket that was to be theirs is missing."""
+    stale = any(
+        publication.credentials.bucket not in existing
+        and publication.previous_bucket
+        and publication.previous_bucket != publication.credentials.bucket
+        for publication in plan.publications
+    )
+    if not stale:
+        return ""
+    config = plan.config_bucket
+    config_missing = config is not None and config not in existing
+    config_in_use = config is not None and any(
+        publication.previous_bucket == config for publication in plan.publications
+    )
+    if config_missing and not config_in_use:
+        return (
+            f"the config bucket {config!r} is not in effect; "
+            "the relations still use their previous buckets"
+        )
+    return "the relations still use their previous buckets"
 
 
 def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
@@ -646,7 +722,8 @@ def settle(plan: BucketPlan, attempts: tuple[Attempt, ...]) -> Settlement:
         else:
             failures.append(verdict)
     publications = tuple(p for p in plan.publications if p.credentials.bucket in existing)
-    return Settlement(publications, tuple(failures), tuple(existing))
+    buckets = tuple(existing)
+    return Settlement(publications, tuple(failures), buckets, _in_effect(plan, buckets))
 
 
 def settle_unreachable(plan: BucketPlan, reason: str) -> Settlement:
@@ -655,6 +732,7 @@ def settle_unreachable(plan: BucketPlan, reason: str) -> Settlement:
         publications=(),
         failures=(*plan.invalid, *(Unreachable(request, reason) for request in plan.requests)),
         buckets=(),
+        in_effect=_in_effect(plan, ()),
     )
 
 
@@ -697,16 +775,21 @@ def summarize(failures: tuple[BucketFailure, ...]) -> str:
     return "; ".join(sorted({failure.message for failure in failures}))
 
 
+def _with_note(message: str, note: str) -> str:
+    return f"{message}; {note}" if note else message
+
+
 @dataclass(frozen=True)
 class WaitingForS3:
     """Some buckets could not be created, but the S3 endpoint may yet come up."""
 
     failures: tuple[TransientFailure, ...]
+    in_effect: str = ""  # what the relations keep using when their new bucket failed
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return summarize(self.failures)
+        return _with_note(summarize(self.failures), self.in_effect)
 
 
 @dataclass(frozen=True)
@@ -714,11 +797,12 @@ class BucketsRejected:
     """Some buckets cannot be created, whatever the charm does."""
 
     failures: tuple[PermanentFailure, ...]
+    in_effect: str = ""  # what the relations keep using when their new bucket failed
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return summarize(self.failures)
+        return _with_note(summarize(self.failures), self.in_effect)
 
 
 @dataclass(frozen=True)
@@ -753,23 +837,53 @@ class Serving:
 
 @dataclass(frozen=True)
 class NotServing:
-    """The S3 endpoint of the unit did not answer. It may well be starting."""
+    """The S3 endpoint of the unit did not answer, or answered without serving.
+
+    It may well be starting. `unreachable` tells the two apart: no reply at all, or an HTTP
+    error status.
+    """
 
     reason: str
+    unreachable: bool = True
 
     @property
     def message(self) -> str:
         """Return the text to show to the admin."""
-        return f"S3 endpoint unreachable: {self.reason}"
+        if self.unreachable:
+            return f"S3 endpoint unreachable: {self.reason}"
+        return f"S3 endpoint not serving: {self.reason}"
 
 
 def judge_serving(answer: S3Response) -> Serving | NotServing:
-    """Decide whether the S3 endpoint is up: any HTTP reply counts, as for `wait_for_s3`."""
+    """Decide whether the S3 endpoint serves: only a 2xx or 3xx reply counts.
+
+    `wait_for_s3` stays broader on purpose: while the workload starts, an answer of any kind is
+    progress. The status is stricter, so an endpoint that only answers errors is not Active.
+    """
     match answer:
-        case HttpReply():
+        case HttpReply(status=status) if 200 <= status < 400:
             return Serving()
+        case HttpReply(status=status):
+            return NotServing(f"HTTP {status}", unreachable=False)
         case NoReply(reason=reason):
             return NotServing(reason)
+        case other:
+            assert_never(other)
+
+
+def after_settling(answer: S3Response, settlement: Settlement) -> Settlement | NotServing:
+    """Prefer the bucket failures; otherwise say whether the endpoint serves.
+
+    A settlement without failures stays one when the endpoint serves, so the reconcile action can
+    report the buckets it left. An endpoint that only answers errors is not Active.
+    """
+    if settlement.failures:
+        return settlement
+    match judge_serving(answer):
+        case Serving():
+            return settlement
+        case NotServing() as not_serving:
+            return not_serving
         case other:
             assert_never(other)
 
@@ -788,8 +902,17 @@ UnitState = (
 )
 
 
-def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
-    """Return the state of the unit, given what is known about it in this hook."""
+def unit_state(
+    unit: UnitFacts,
+    outcome: HookOutcome,
+    stored_failure: str | None = None,
+) -> UnitState:
+    """Return the state of the unit, given what is known about it in this hook.
+
+    A workload start failure stored by a previous hook is shown until a reconcile replaces it,
+    so that a later endpoint probe cannot hide why the last reconcile failed. A current invalid
+    copies option still comes first.
+    """
     gated = gate(unit)
     if not isinstance(gated, Ready):
         return gated
@@ -799,6 +922,8 @@ def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
     copies = check_copies(unit.copies, unit.planned_units)
     if not isinstance(copies, CopiesOk):
         return copies
+    if stored_failure is not None:
+        return WorkloadFailed(stored_failure)
     match outcome:
         case NotAssessed() | NotServing():
             return outcome
@@ -813,10 +938,10 @@ def unit_state(unit: UnitFacts, outcome: HookOutcome) -> UnitState:
 def _settled_state(settlement: Settlement) -> WaitingForS3 | BucketsRejected | Healthy:
     permanent = tuple(f for f in settlement.failures if isinstance(f, PermanentFailure))
     if permanent:
-        return BucketsRejected(permanent)
+        return BucketsRejected(permanent, settlement.in_effect)
     transient = tuple(f for f in settlement.failures if isinstance(f, TransientFailure))
     if transient:
-        return WaitingForS3(transient)
+        return WaitingForS3(transient, settlement.in_effect)
     return Healthy()
 
 
@@ -1004,7 +1129,12 @@ def _printable(text: str) -> str:
 # ---------------------------------------------------------------------------------------------
 
 VOLUME_FILES = "*.dat"  # the data files of the volumes, at the top of STORAGE_PATH
+# The data files of the erasure-coded shards, at the top of STORAGE_PATH. `.ecx` and `.ecj` are
+# the index and the deletion journal, and `.vif` the volume info: none of them holds data.
+EC_SHARD_FILES = "*.ec[0-9][0-9]"
 # A timed-out evacuation fails the hook; Juju retries it, and it goes on from the volumes left.
+# One hour covers a large volume move; a hung session also holds the unit in maintenance that
+# long, and the copies check makes a retried attempt safe.
 EVACUATION_TIMEOUT = 3600  # seconds
 # What non-interactive `weed shell` prints on stderr when a command fails (`processEachCmd` and
 # `RunShell` of weed/shell/shell_liner.go); older weed exits 0 even then.
@@ -1026,12 +1156,25 @@ class SessionFailed:
 
 
 @dataclass(frozen=True)
+class StorageFiles:
+    """What the storage of the unit holds, before it goes."""
+
+    volumes: bool  # regular volume files
+    ec_shards: bool  # erasure-coded shard files
+
+    @property
+    def any(self) -> bool:
+        """Return whether the storage holds anything to move."""
+        return self.volumes or self.ec_shards
+
+
+@dataclass(frozen=True)
 class DepartureFacts:
     """What is known about the unit that is being removed."""
 
     remaining_units: int  # the planned units: those that stay
     pebble: PebbleConnection
-    has_volumes: bool  # volume files in the storage; False if pebble is not reachable
+    files: StorageFiles  # what the storage holds; empty if pebble is not reachable
 
 
 @dataclass(frozen=True)
@@ -1040,10 +1183,32 @@ class NothingToEvacuate:
 
 
 @dataclass(frozen=True)
+class UnitStays:
+    """The unit is not one of the highest units: a scale-down removes only those.
+
+    `data-storage-detaching` also fires when the storage of a unit that stays is detached. That
+    is not supported: the unit would leave the cluster while the application keeps it.
+    """
+
+    ordinal: int
+    planned_units: int
+
+    @property
+    def message(self) -> str:
+        """Return the text to log, and to fail the hook with."""
+        return (
+            f"Volume evacuation failed: unit {self.ordinal} is not one of the highest units "
+            f"(the application has {self.planned_units} planned); detaching the storage of a "
+            "unit that stays is not supported"
+        )
+
+
+@dataclass(frozen=True)
 class Evacuate:
     """Keep new volumes and writes off this unit, and move its volumes to the units that stay.
 
-    The target holds no copy of the volume yet; the units that stay are tried in turn.
+    Each unit that stays is a target in turn: `volumeServer.evacuate -target` moves what it can,
+    and the next target takes what the previous one could not (no room, or a copy already there).
     """
 
     request: ShellRequest
@@ -1101,27 +1266,66 @@ class Unlisted:
         return "Volume evacuation failed: the volume server of this unit is not in the cluster"
 
 
+@dataclass(frozen=True)
+class EcShardsRemain:
+    """EC shards of this unit are still on it after the evacuation: leaving would lose them."""
+
+    @property
+    def message(self) -> str:
+        """Return the text to log, and to fail the hook with."""
+        return "Volume evacuation failed: EC shards remain on the unit"
+
+    @property
+    def hint(self) -> str:
+        """Return what the admin can do about the shards."""
+        return (
+            "Move the remaining EC shards with `ec.balance -apply`, or delete redundant copies "
+            "with `ec.shard.unmount -volumeId=<id> -shardId=<ids> -delete -apply`; then let "
+            "Juju retry."
+        )
+
+
+@dataclass(frozen=True)
+class NoEcShards:
+    """No EC shard of this unit is left on it."""
+
+
+def judge_ec_shards(files: StorageFiles) -> NoEcShards | EcShardsRemain:
+    """Decide whether any EC shard of this unit is still on it after the evacuation."""
+    return EcShardsRemain() if files.ec_shards else NoEcShards()
+
+
 def _volume_server(topology: Topology, ordinal: int) -> str:
     return f"{topology.pod_host(ordinal)}:{VOLUME_PORT}"
 
 
 def plan_departure(
     facts: DepartureFacts, topology: Topology
-) -> NothingToEvacuate | WaitingForPebble | Evacuate | Leave:
+) -> NothingToEvacuate | UnitStays | WaitingForPebble | Evacuate | Leave:
     """Return what the unit does about its volumes before it goes.
 
-    The units that stay are those of the ordinals below the planned units. They are tried in
+    Only the highest ordinals leave, as a scale-down removes them. A unit below the planned count
+    stays, so detaching its storage is not supported and fails rather than taking its volume
+    server out of the cluster.
+
+    The units that stay are those of the ordinals below the planned units. Each is a target in
     turn, starting at the one of this unit's ordinal modulo their number, so that units that leave
     together start on different ones, and no volume is ever sent to another unit that leaves.
-    `-skipNonMoveable` lets a pass skip a volume its target holds a copy of already: the next
-    pass tries the next unit. It also skips failed moves, which the check of the copies catches.
+    `volumeServer.evacuate -target` moves everything it can to that target; `-skipNonMoveable`
+    lets the next pass take what the target could not (no room, or a copy already there), and the
+    check of the copies catches what no pass moved.
+
+    EC shards are moved by the same `volumeServer.evacuate`; the caller checks afterwards that
+    none are left on the unit.
     """
     remaining = facts.remaining_units
     if remaining == 0:
         return NothingToEvacuate()
+    if topology.ordinal < remaining:
+        return UnitStays(topology.ordinal, remaining)
     if isinstance(facts.pebble, WaitingForPebble):
         return facts.pebble
-    if not facts.has_volumes:
+    if not facts.files.any:
         return plan_leave(topology)
 
     me = _volume_server(topology, topology.ordinal)

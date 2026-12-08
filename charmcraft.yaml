@@ -88,9 +88,16 @@ config:
         the old one.
 
         The name must be a valid S3 bucket name: 3-63 lowercase letters, digits, hyphens or
-        dots, starting and ending with a letter or digit. An invalid name puts the unit in
+        dots, starting and ending with a letter or digit. An invalid value puts the unit in
         blocked status; the relations then get the bucket they ask for, or the one named after
-        them.
+        them. When this option is set to a valid name, it takes precedence over the bucket a
+        relation asks for: an invalid bucket in a relation's data is then only logged, because
+        it does not decide what the relation gets. Without this option, an invalid bucket a
+        relation asks for still blocks the unit.
+
+        When a bucket that a relation was to get cannot be created, the relation data is left as
+        it was: the relation keeps the bucket it already had. The unit status says the new bucket
+        is not in effect and that the relations still use their previous buckets.
 
     copies:
       type: int
@@ -104,15 +111,23 @@ config:
         while at least that many units are up: with a unit down, only if the application has more
         units than copies.
 
-        It applies to all the data, not only to what is written next: within about 17 minutes of a
-        change, the master gives every volume this number of copies, adding or removing copies,
-        and it keeps making again the copies that were lost. It needs at least as many units: with
-        fewer, the units are blocked and writes fail until the application is scaled up. An
-        invalid value blocks the units and leaves the master as it was.
+        It applies to all the data, not only to what is written next. The master's maintenance
+        run, about every 17 minutes, adds one missing copy per volume and run and removes surplus
+        copies; it also keeps making again the copies that were lost. Changing 1 to 3 on existing
+        volumes can therefore take two runs, up to ~34 minutes. A change restarts the master,
+        which restarts that countdown. It needs at least as many planned units (pending ones
+        included): with fewer, the units are blocked as a goal-state warning, and the master
+        still asks for the copies, so writes may fail until the units join. An invalid value
+        blocks the units and leaves the master as it was.
 
         A copy only protects against losing a unit's storage if the units' storage is on different
         disks. Replication set per bucket with `fs.configure` is not kept: the master gives every
         volume this number of copies.
+
+        Erasure-coded volumes are outside this option: the master's repair script does not
+        change them, and their 10+4 parity protects them. A unit that is removed still moves its
+        EC shards to the units that stay; if any remain, the hook fails and logs how to move or
+        delete them.
 
 actions:
   reconcile:
@@ -128,6 +143,11 @@ actions:
       `output`, what the commands print, and `messages`, what they say on stderr (errors,
       mostly), if anything. Tabs are expanded to spaces and trailing spaces dropped, so that
       `juju run` prints lines.
+
+      The charm does not observe or reconcile what you run here. Commands that change the
+      cluster (`ec.encode`, `volumeServer.*`, `volume.*`, `s3.bucket.delete`, `fs.rm`, `lock`)
+      can invalidate the assumptions behind the unit status, `copies` and scale-down; the charm
+      will not repair or reverse them. Use for inspection unless you know the consequences.
     params:
       command:
         type: string

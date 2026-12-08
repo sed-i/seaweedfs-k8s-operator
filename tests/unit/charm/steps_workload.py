@@ -21,6 +21,8 @@ from support import (
     with_exec,
 )
 
+import core
+
 CHANGE = {
     "id": "1",
     "kind": "replan",
@@ -130,10 +132,24 @@ def given_the_storage_of_the_unit_holds_a_volume(state, what):
         (data / "config-bucket_3.dat").touch()
 
 
+@given("the storage of the unit holds an EC shard")
+def given_the_storage_of_the_unit_holds_an_ec_shard(state):
+    data = Path(state.get_container("seaweedfs").mounts["data"].source)
+    (data / "config-bucket_3.ec00").touch()
+
+
 @given("the evacuation moves every volume off the unit")
 def given_the_evacuation_moves_every_volume_off_the_unit(monkeypatch):
     # The unit holds a volume when the hook starts, and none once the volumes were moved.
-    monkeypatch.setattr("ops.model.Container.list_files", Mock(side_effect=[[Mock()], []]))
+    calls = {
+        core.VOLUME_FILES: iter(([Mock()], [])),
+        core.EC_SHARD_FILES: iter(([], [])),
+    }
+
+    def list_files(self, path, *, pattern=None, itself=False):
+        return next(calls[pattern])
+
+    monkeypatch.setattr("ops.model.Container.list_files", list_files)
 
 
 # --- Then ----------------------------------------------------------------------------------
@@ -167,7 +183,7 @@ def then_the_workload_version_is(state, version):
 )
 def then_the_environment_variable_of_the_workload_is(state, name, value):
     layer = state.get_container("seaweedfs").layers["seaweedfs"]
-    assert layer.services["seaweedfs"].environment[name] == value
+    assert layer.services["seaweedfs"].environment[name] == expand(state, value)
 
 
 @then(parsers.parse('the workload has no environment variable "{name}"'))
@@ -225,3 +241,9 @@ def then_weed_shell_runs_n_sessions(ctx, n):
 def then_a_warning_matching_is_logged(ctx, pattern):
     warnings = [line.message for line in ctx.juju_log if line.level == "WARNING"]
     assert any(re.search(pattern, message) for message in warnings), warnings
+
+
+@then(parsers.parse('an error matching "{pattern}" is logged'))
+def then_an_error_matching_is_logged(ctx, pattern):
+    errors = [line.message for line in ctx.juju_log if line.level == "ERROR"]
+    assert any(re.search(pattern, message) for message in errors), errors

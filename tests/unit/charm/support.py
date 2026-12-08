@@ -82,11 +82,14 @@ def peers(state: testing.State) -> testing.PeerRelation:
 def expand(state: testing.State, text: str) -> str:
     """Put the id of a relation, the FQDN of a pod, or the bucket name rule, in place of its name.
 
-    A name in braces: `{mimir}` for the relation named mimir, `{pod 2}` for pod 2.
+    A name in braces: `{mimir}` for the relation named mimir, `{pod 2}` for pod 2, and
+    `{cluster domain}` for the domain after the pod name.
     """
     names = {r.remote_app_name: r.id for r in state.relations if isinstance(r, testing.Relation)}
     pods = {f"pod {n}": pod_fqdn(n) for n in range(8)}
-    return text.format_map({"bucket name rule": BUCKET_NAME_RULE, **pods, **names})
+    return text.format_map(
+        {"bucket name rule": BUCKET_NAME_RULE, "cluster domain": POD_DOMAIN, **pods, **names}
+    )
 
 
 def hook_event(

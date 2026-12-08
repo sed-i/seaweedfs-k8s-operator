@@ -17,7 +17,10 @@ Things to know before relying on it:
   can reach it list, read, write and delete every bucket without credentials: the `anonymous`
   identity of its S3 config may do everything, and the charm itself creates the buckets that way.
   A request that carries credentials is checked, so a wrong key is refused while none is accepted.
-  Every requirer gets the same pair, `placeholder`. Keep the unit on a network you trust.
+  Every requirer gets the same pair, `placeholder`. The S3 config also defines an `admin` identity
+  (`admin`/`admin`) with every action and every bucket; the charm does not use it. It is kept as a
+  break-glass identity, not a secret: anyone who can reach the endpoint can already use the
+  anonymous identity. Keep the unit on a network you trust.
 - The data lives on the `data` storage of each unit, which is 1 GiB unless you ask for more when
   deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
@@ -55,6 +58,13 @@ because:
 2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
    app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
 
+When the option is set to a valid name, an invalid bucket in a relation's data is only logged; it
+does not decide what the relation gets. Without the option, an invalid request blocks the unit.
+
+When a bucket that a relation was to get cannot be created, the relation data is left as it was:
+the relation keeps the bucket it already had. The status says the new bucket is not in effect and
+that the relations still use their previous buckets.
+
 The rules for choosing, creating and validating bucket names (what the leader unit creates, what an
 invalid name does) are in the description of the `bucket` config option, in
 [charmcraft.yaml](charmcraft.yaml) or with `juju config swfs`.
@@ -72,6 +82,15 @@ that stay.
 - The leader, whichever unit it is, creates the buckets and writes the relation data.
 - The units are peers on the `cluster` relation, which carries no data: when a unit joins or
   leaves, the others check again that the copies fit, and show it in their status.
+
+A newly elected leader reconciles the workload, the buckets and the relation data on
+`leader-elected`. Juju guarantees it leadership for only about 30 seconds from that event, while
+the reconcile can wait 30 seconds for the S3 endpoint and retry bucket creation. If the lease
+expires before the relation data is written, the write is skipped: the s3 library checks
+leadership and returns without raising. The charm logs a warning when it notices it is no longer
+leader; the hook still ends, and the relation data stays missing until the next leader's
+`leader-elected` writes it. Bucket creation is anonymous and idempotent, so the repeat is
+harmless.
 
 Unit 0 cannot be removed on its own: Juju removes the highest units first.
 
@@ -99,15 +118,21 @@ ones. Its digits count the extra copies in other data centers, in other racks, a
 of the same rack. The charm sets no data center nor rack, so only the last digit is used.
 
 - A change applies to all the data, not only to what is written next. New volumes get the number
-  of copies at once; the volumes that exist get it within about 17 minutes, when the master next
-  runs its maintenance script. That script also makes again the copies that were lost.
-- With more copies than units, every unit is blocked, and the master still asks for the copies, so
-  writes fail until the application is scaled up. An invalid value (not 1, 2 or 3) blocks the
-  units too, and leaves the master as it was.
+  of copies at once. The volumes that exist get it from the master's maintenance run, about every
+  17 minutes: each run adds one missing copy per volume and removes surplus copies, and also makes
+  again the copies that were lost. Changing 1 to 3 on existing volumes can therefore take two
+  runs, up to ~34 minutes. A change restarts the master, which restarts that countdown.
+- With more copies than planned units, every unit is blocked: the check is goal-state, from the
+  plan, pending units included. The master still asks for the copies, so writes may fail until
+  the units join. An invalid value (not 1, 2 or 3) blocks the units too, and leaves the master as
+  it was.
 - A copy only protects against losing a unit's storage if the storage of the units is on different
   disks, or nodes. Pods that share a disk or a node lose their copies together.
 - The replication that `fs.configure -replication` sets on a bucket is not kept: the master gives
   every volume `copies` copies.
+- Erasure-coded volumes are outside `copies`: the repair script does not touch them, and their
+  10+4 parity protects them. Removing a unit still moves its EC shards; if any remain, the hook
+  fails and logs how to move (`ec.balance -apply`) or delete (`ec.shard.unmount`) them.
 
 ```bash
 juju scale-application swfs 3 && juju config swfs copies=2
@@ -128,19 +153,37 @@ juju run swfs/0 shell command='"lock\nvolume.balance -byDiskUsage -apply\nunlock
 says nothing about how full a unit is.
 
 ### Removing units
+Only a scale-down removes units, and it removes the highest ordinals. Detaching the storage of a
+unit that stays is not supported: the `data-storage-detaching` hook fails rather than taking that
+unit's volume server out of the cluster.
+
 When a unit is removed with its storage (a scale-down), its `data-storage-detaching` hook runs
 while its pod and storage are still there. The unit goes to maintenance mode (status
 `Evacuating volumes to the units that stay`), so that the master places no new volume on it and
-assigns no write to its volumes, and moves each volume to a unit that stays and does not hold a
-copy of it yet, starting with the unit `<its number> mod <units left>`. It then checks that every
-volume it still holds has a copy on a unit that stays, and leaves the cluster. Copies that were
-lost along the way come back through the repair of the copies.
+assigns no write to its volumes. It then moves the volumes to the units that stay, one target at a
+time, starting with the unit `<its number> mod <units left>`: `volumeServer.evacuate -target`
+moves everything it can to that target, and the next target takes what the previous one could not
+(no room, or a copy already there). It then checks that every volume it still holds has a copy on
+a unit that stays, and leaves the cluster. Copies that were lost along the way come back through
+the repair of the copies.
+
+The evacuation session is allowed one hour. That covers a large volume move, but a hung
+`weed shell` also holds the unit in Maintenance for up to that hour before the hook fails and the
+retry starts; the copies check makes a killed and retried attempt safe.
 
 If anything fails, the hook fails: the unit shows `error` with
 `hook failed: "data-storage-detaching"`, the reason is logged at ERROR level
 (`juju debug-log --include swfs/N --level ERROR`), and Juju retries the hook, which goes on with
 the volumes that are left. `juju resolve --no-retry swfs/N` gives up and loses the volumes of that
-unit that have no other copy. Removing the whole application moves nothing.
+unit that have no other copy. Juju retries failed hooks only while the model's
+`automatically-retry-hooks` setting is true (the default); with it disabled, the unit stays in
+error until you fix the cause and run `juju resolve swfs/N`. Removing the whole application moves
+nothing.
+
+Erasure-coded shards are moved with the volumes. A shard has no copy elsewhere, so if any shard
+remains on the unit the hook fails with `Volume evacuation failed: EC shards remain on the unit`
+and logs what to do: move them with `ec.balance -apply`, or delete redundant copies with
+`ec.shard.unmount -volumeId=<id> -shardId=<ids> -delete -apply`, then let Juju retry.
 
 To move the volumes of a unit by hand, before a scale-down, or to unstick a unit whose targets
 are full:
@@ -203,6 +246,15 @@ s3cmd --host=$UNIT:8333 --access_key=placeholder --secret_key=placeholder --host
 The `shell` action runs [`weed shell`](https://github.com/seaweedfs/seaweedfs/wiki/Weed-Shell)
 commands in the workload container, against the master on unit 0 (port 9333) and the filer of the
 unit it runs on (port 8888), and returns what they print.
+
+**Warning:** the charm does not observe or reconcile what you run here. Commands that change the
+cluster (`ec.encode`, `volumeServer.*`, `volume.*`, `s3.bucket.delete`, `fs.rm`, `lock`) can
+invalidate the assumptions behind the unit status, `copies` and scale-down; the charm will not
+repair or reverse them. Use for inspection unless you know the consequences.
+
+`weed shell` sessions time out after 60 seconds. When one does, the charm logs the timed-out
+command and a `juju run <unit> shell command=...` hint for running it by hand; the shell action
+has the same 60-second timeout, so use a narrower command if it runs long.
 
 Besides the bucket that each relation gets (see above), `s3-credentials-<relation id>` is created for
 each relation (see `juju status --relations` for the ids). Each bucket is a directory under

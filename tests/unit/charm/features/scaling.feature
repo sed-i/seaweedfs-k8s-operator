@@ -67,6 +67,15 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
     Then the hook fails with "the volume server of this unit is not in the cluster"
     And weed shell runs 2 sessions
 
+  Scenario: EC shards left behind keep the unit, in error, with a hint
+    Given the application has 2 planned units
+    And the unit is on pod 3
+    And the storage of the unit holds an EC shard
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "Volume evacuation failed: EC shards remain on the unit"
+    And an error matching "ec.balance -apply" is logged
+    And weed shell runs 1 session
+
   Scenario: A unit without volumes only leaves the cluster
     Given the application has 2 planned units
     And the unit is on pod 2
@@ -90,6 +99,14 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
     When the "data-storage-detaching" hook runs
     Then nothing is run in the workload container
 
+  Scenario: Detaching the storage of a unit that stays keeps its volume server
+    Given the application has 2 planned units
+    And the unit is on pod 1
+    And the storage of the unit holds a volume
+    When the "data-storage-detaching" hook runs
+    Then the hook fails with "not one of the highest units"
+    And nothing is run in the workload container
+
   Scenario Outline: A unit whose volumes cannot be moved stays, in error, for Juju to retry
     Given the application has 2 planned units
     And the unit is on pod 2
@@ -106,24 +123,25 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
 
   Scenario: A unit without pebble stays, in error, for Juju to retry
     Given the application has 2 planned units
+    And the unit is on pod 2
     And pebble is not reachable
     When the "data-storage-detaching" hook runs
     Then the hook fails with "Waiting for Pebble"
     And nothing is run in the workload container
 
-  Scenario: A unit that leaves blocks the units that stay when the copies no longer fit
+  Scenario: A unit that leaves blocks the units that stay when the plan has fewer units than copies
     Given the units are peers
     And the copies config option is 2
     And the unit status is active
     When the "cluster-relation-departed" hook runs
     Then the S3 endpoint is probed, not waited for
-    And the unit status is blocked: copies=2 needs 2 units, the application has 1: writes fail until it scales up
+    And the unit status is blocked: copies=2 needs 2 units, the application is planned for 1: writes may fail until the units join
 
-  Scenario: A unit that joins clears a block on the copies that no longer holds
+  Scenario: A unit that joins clears a block on the copies the plan no longer asks for
     Given the application has 2 planned units
     And the units are peers
     And the copies config option is 2
-    And the unit status is blocked: copies=2 needs 2 units, the application has 1: writes fail until it scales up
+    And the unit status is blocked: copies=2 needs 2 units, the application is planned for 1: writes may fail until the units join
     When the "cluster-relation-joined" hook runs
     Then the S3 endpoint is probed, not waited for
     And the unit status is active

@@ -93,7 +93,7 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       Then no bucket is created
       And the unit status is active
 
-  Rule: An invalid bucket name blocks the unit, and is not used
+  Rule: The bucket config option decides what is in effect, and whether an invalid name blocks
 
     Scenario: An invalid bucket config option is reported, not used
       Given the bucket config option is "my bucket"
@@ -103,12 +103,30 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       And "mimir" is given the bucket "s3-credentials-{mimir}"
       And the unit status is blocked: Invalid bucket name 'my bucket': {bucket name rule}
 
-    Scenario: An invalid bucket a requirer asks for is reported, not used
+    Scenario: An invalid bucket a requirer asks for blocks when no config option is set
       Given a relation "mimir" that asks for the bucket "My Bucket"
       When the "update-status" hook runs
       Then the bucket "s3-credentials-{mimir}" is created
       And "mimir" is given the bucket "s3-credentials-{mimir}"
       And the unit status is blocked: Invalid bucket name 'My Bucket': {bucket name rule}
+
+    Scenario: An invalid bucket a requirer asks for is ignored when the config option is set
+      Given the bucket config option is "config-bucket"
+      And a relation "mimir" that asks for the bucket "My Bucket"
+      When the "update-status" hook runs
+      Then the buckets "config-bucket, s3-credentials-{mimir}" are created
+      And "mimir" is given the bucket "config-bucket"
+      And a warning matching "Ignoring invalid bucket name 'My Bucket' from relation .*the bucket config option is set" is logged
+      And the unit status is active
+
+    Scenario: A new config bucket that cannot be created leaves the previous bucket in effect
+      Given the bucket config option is "new-bucket"
+      And a relation "mimir"
+      And the relation "mimir" was given the bucket "old-bucket"
+      And creating the bucket "new-bucket" gets HTTP 403
+      When the "config-changed" hook runs
+      Then "mimir" is given the bucket "old-bucket"
+      And the unit status is blocked: Cannot create bucket 'new-bucket': HTTP 403; the config bucket 'new-bucket' is not in effect; the relations still use their previous buckets
 
   Rule: Every unit serves S3; the leader owns the buckets
 
@@ -144,6 +162,18 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       When the "update-status" hook runs
       Then the unit status is waiting: S3 endpoint unreachable: refused
 
+    Scenario: A unit that is not the leader waits when its S3 endpoint does not serve
+      Given the unit is not the leader
+      And the S3 endpoint answers HTTP 500
+      When the "update-status" hook runs
+      Then the unit status is waiting: S3 endpoint not serving: HTTP 500
+
+    Scenario: A unit with nothing to create waits when its S3 endpoint does not serve
+      Given the S3 endpoint answers HTTP 500
+      When the "update-status" hook runs
+      Then no bucket is created
+      And the unit status is waiting: S3 endpoint not serving: HTTP 500
+
   Rule: The workload serves S3, with the proxy settings of the model
 
     Scenario: The workload is configured and started once pebble is ready
@@ -160,7 +190,7 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       And the model config "juju-no-proxy" is "a,b"
       When the "seaweedfs-pebble-ready" hook runs
       Then the environment variable "https_proxy" of the workload is "https://proxy:1"
-      And the environment variable "no_proxy" of the workload is "a,b"
+      And the environment variable "no_proxy" of the workload is "a,b,.{cluster domain}"
       And the environment variable "http_proxy" of the workload is ""
 
   Rule: The unit status says what stands in the way
@@ -177,7 +207,7 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       And the bucket config option is "config-bucket"
       And a relation "mimir"
       When the "seaweedfs-pebble-ready" hook runs
-      Then the unit status is blocked: Workload failed to start: replan failed: - exited quickly
+      Then the unit status is blocked: Workload failed to start: replan failed: - exited quickly (run reconcile to retry)
       And no bucket is created
       And the S3 endpoint is not waited for
 
@@ -223,3 +253,10 @@ Feature: Requirements: S3 buckets for the charms related to seaweedfs-k8s
       Given pebble fails to run commands with an API error
       When the admin runs the "shell" action with the command "fs.ls /buckets"
       Then the action fails with "weed shell failed: .*boom"
+
+    Scenario: The shell action times out and logs how to run it by hand
+      Given pebble fails to run commands with a timeout
+      When the admin runs the "shell" action with the command "fs.tree /buckets"
+      Then the action fails with "weed shell failed: .*took too long"
+      And a warning matching "timed out after 60" is logged
+      And a warning matching "juju run .* shell command=" is logged

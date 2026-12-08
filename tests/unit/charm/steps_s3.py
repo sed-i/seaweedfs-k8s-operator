@@ -20,6 +20,11 @@ def given_the_s3_endpoint_does_not_come_up(probe_s3, wait_for_s3, reason):
     probe_s3.return_value = wait_for_s3.return_value = core.NoReply(reason)
 
 
+@given(parsers.parse("the S3 endpoint answers HTTP {status:d}"))
+def given_the_s3_endpoint_answers_http(probe_s3, wait_for_s3, status):
+    probe_s3.return_value = wait_for_s3.return_value = core.HttpReply(status)
+
+
 @given(parsers.re(r"bucket creation gets (?P<reply>.+?)(?P<once> once)?"))
 def given_bucket_creation_gets(create_bucket, reply, once):
     if once:

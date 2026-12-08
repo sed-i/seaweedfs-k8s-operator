@@ -13,6 +13,7 @@ reconciles the buckets and the relation data. A unit that is removed moves its v
 units that stay first (see `core.plan_departure`).
 """
 
+import json
 import logging
 import os
 import socket
@@ -33,25 +34,36 @@ logger = logging.getLogger(__name__)
 # Every event that Juju can send to the charm: all the hook events, and the actions.
 OBSERVED_EVENTS = {*all_events, ops.ActionEvent}
 
+# A workload start failure is stored so that a later hook does not hide it behind a healthy
+# endpoint; it is shown until a reconcile replaces it.
+WORKLOAD_RETRY_HINT = " (run reconcile to retry)"
+
 
 class EvacuationError(Exception):
     """The volumes of a unit that is removed could not be moved.
 
-    The hook fails, so that Juju keeps the unit and its storage, and retries.
+    The hook fails, so that Juju keeps the unit and its storage, and retries it with the model's
+    default `automatically-retry-hooks=true`; with that disabled, an admin has to `juju resolve`.
     """
 
 
 class _S3Publisher(S3Provider):
-    """The s3 lib's provider, for its setters only: without the observer its `__init__` adds.
+    """The s3 lib's provider, for its databag writer only: without the observer it would add.
 
     The charm reconciles the relation data itself, on every event that may change it (see
-    `SeaweedfsK8S.dispatcher`). The lib's `relation_changed` observer would only write a `data`
-    bookkeeping key into our databag and emit `credentials_requested`, which nothing observes.
+    `SeaweedFSK8S.dispatcher`). The lib's `relation_changed` observer would only write a `data`
+    bookkeeping key into our databag and emit `credentials_requested`, which nothing observes;
+    this charm intentionally avoids avoidable observers, towards ops-free charm libraries.
+
+    This bypasses `S3Provider.__init__` and relies on `update_connection_info` using only
+    `local_unit` (the leadership check), `charm.model` and `local_app` (the relation lookup and
+    write) and `relation_name`. The attributes are set below as the lib does. Re-check this when
+    fetching a newer lib; the relation data contract test catches a change in the keys written.
     """
 
     def __init__(self, charm: ops.CharmBase, relation_name: str):
         # Skip `S3Provider.__init__`, which registers the observer: initialize the `ops.Object`,
-        # then set what the setters read (through `update_connection_info`), as the lib does.
+        # then set the state `update_connection_info` reads, as the lib does.
         super(S3Provider, self).__init__(charm, relation_name)
         self.charm = charm
         self.local_app = charm.model.app
@@ -62,8 +74,11 @@ class _S3Publisher(S3Provider):
 class SeaweedfsK8S(ops.CharmBase):
     """Charm the application."""
 
+    _stored = ops.StoredState()
+
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
+        self._stored.set_default(workload_failure=None)
         # Fetched once, so that every decision in this hook is made on the same facts.
         self._unit_facts = self._fetch_unit_facts()
         # What this hook came to; read by `_update_unit_status`. Until a reconcile has attempted
@@ -88,7 +103,9 @@ class SeaweedfsK8S(ops.CharmBase):
             # or a config change (`copies` is in the layer of the master). On every other hook it
             # is left as it is, so that what an admin does to it by hand while troubleshooting is
             # not reverted at the next `update-status`. A layer that did not change restarts
-            # nothing.
+            # nothing. A leader can lose its lease while this hook runs; the relation-data write
+            # then returns without writing (the s3 lib checks leadership and does not raise), so
+            # the next leader's `leader-elected` writes it. The work is idempotent.
             case JujuContext(
                 hook_name=(
                     "leader-elected"
@@ -167,21 +184,38 @@ class SeaweedfsK8S(ops.CharmBase):
             stdout, stderr = self._container.exec(
                 list(request.argv), stdin=request.stdin, timeout=request.timeout
             ).wait_output()
+        except ops.pebble.TimeoutError as e:
+            logger.warning("weed shell timed out after %ss: %s", request.timeout, e)
+            self._log_shell_timeout_hint(request)
+            return core.ShellFailed(str(e))
         except ops.pebble.Error as e:
             logger.warning("weed shell failed: %s", e)
             return core.ShellFailed(str(e))
         return core.ShellRan(stdout, stderr or "")
+
+    def _log_shell_timeout_hint(self, request: core.ShellRequest):
+        """Tell the admin how to run the timed-out commands with the shell action."""
+        logger.warning(
+            "To run the timed-out commands by hand, use the shell action: "
+            "juju run %s shell command='%s'; the shell action has a %ss timeout, "
+            "so use a narrower command if it runs long",
+            self.unit.name,
+            json.dumps(request.stdin),
+            core.SHELL_TIMEOUT,
+        )
 
     def _on_data_storage_detaching(self):
         """Move the volumes of the unit to the units that stay, then leave the cluster."""
         facts = core.DepartureFacts(
             remaining_units=self.app.planned_units(),
             pebble=self._unit_facts.pebble,
-            has_volumes=self._has_volumes(),
+            files=self._fetch_storage_files(),
         )
         match core.plan_departure(facts, self._topology):
             case core.NothingToEvacuate():
                 pass
+            case core.UnitStays() as unsupported:
+                self._fail_evacuation(unsupported.message)
             case core.WaitingForPebble() as waiting:
                 self._fail_evacuation(waiting.message)
             case core.Evacuate() as evacuate:
@@ -191,14 +225,23 @@ class SeaweedfsK8S(ops.CharmBase):
             case other:
                 assert_never(other)
 
-    def _has_volumes(self) -> bool:
+    def _fetch_storage_files(self) -> core.StorageFiles:
         if isinstance(self._unit_facts.pebble, core.WaitingForPebble):
-            return False
-        return bool(self._container.list_files(core.STORAGE_PATH, pattern=core.VOLUME_FILES))
+            return core.StorageFiles(volumes=False, ec_shards=False)
+        return core.StorageFiles(
+            volumes=bool(
+                self._container.list_files(core.STORAGE_PATH, pattern=core.VOLUME_FILES)
+            ),
+            ec_shards=bool(
+                self._container.list_files(core.STORAGE_PATH, pattern=core.EC_SHARD_FILES)
+            ),
+        )
 
     def _evacuate(self, evacuate: core.Evacuate):
         # Stays shown until the unit is gone: nothing later in this hook knows better.
         self.unit.status = ops.MaintenanceStatus(evacuate.message)
+        # Only stderr decides whether the session failed; what the commands print on stdout about
+        # skipped or failed moves is informational. The checks below catch what was left behind.
         match core.judge_session(self._run_shell(evacuate.request)):
             case core.SessionFailed() as failed:
                 self._fail_evacuation(evacuate.failure(failed))
@@ -206,7 +249,19 @@ class SeaweedfsK8S(ops.CharmBase):
                 pass
             case other:
                 assert_never(other)
-        if self._has_volumes():
+        files = self._fetch_storage_files()
+        # An EC shard has no copy elsewhere: one left on the unit is lost with it. The evacuation
+        # moves the shards like the volumes; the hint tells the admin how to move or remove what
+        # it could not.
+        match core.judge_ec_shards(files):
+            case core.EcShardsRemain() as remain:
+                logger.error(remain.hint)
+                self._fail_evacuation(remain.message)
+            case core.NoEcShards():
+                pass
+            case other:
+                assert_never(other)
+        if files.volumes:
             # Left behind: volumes that a unit that stays already has a copy of, or that failed
             # to move. Only the former may stay.
             check = self._run_shell(core.plan_copies_check(self._topology))
@@ -285,6 +340,7 @@ class SeaweedfsK8S(ops.CharmBase):
                     name=relation.name,
                     active=relation.active,
                     requested_bucket=self._fetch_requested_bucket(relation),
+                    published_bucket=self._fetch_published_bucket(relation),
                 )
                 for relation in relations
             ),
@@ -296,8 +352,16 @@ class SeaweedfsK8S(ops.CharmBase):
             return ""
         return relation.data[relation.app].get("bucket", "")
 
+    def _fetch_published_bucket(self, relation: ops.Relation) -> str:
+        # What the relation data tells the requirer now, if anything.
+        if not relation.active:
+            return ""
+        return relation.data[self.app].get("bucket", "")
+
     def _unit_state(self) -> core.UnitState:
-        return core.unit_state(self._unit_facts, self._outcome)
+        return core.unit_state(
+            self._unit_facts, self._outcome, self._stored.workload_failure
+        )
 
     # Apply
 
@@ -323,7 +387,8 @@ class SeaweedfsK8S(ops.CharmBase):
         if isinstance(answer, core.WorkloadFailed):
             self._outcome = answer
         elif owns_buckets:
-            self._outcome = self._reconcile_buckets(answer)
+            settlement = self._reconcile_buckets(answer)
+            self._outcome = core.after_settling(answer, settlement)
         else:
             self._outcome = core.judge_serving(answer)
 
@@ -341,7 +406,11 @@ class SeaweedfsK8S(ops.CharmBase):
             self._container.replan()
         except ops.pebble.ChangeError as e:
             logger.warning("The workload failed to start: %s", e)
-            return core.WorkloadFailed(e.err)
+            reason = f"{e.err}{WORKLOAD_RETRY_HINT}"
+            self._stored.workload_failure = reason
+            return core.WorkloadFailed(reason)
+        if self._stored.workload_failure is not None:
+            self._stored.workload_failure = None
         self.unit.set_workload_version(self._fetch_workload_version().label)
 
         # The workload may still be starting after the replan.
@@ -355,6 +424,8 @@ class SeaweedfsK8S(ops.CharmBase):
         """
         relations = self.model.relations[core.RELATION_NAME]
         plan = core.plan_buckets(self._fetch_bucket_facts(relations))
+        for ignored in plan.ignored:
+            logger.warning(ignored.message)
 
         match answer:
             case core.NoReply(reason=reason):
@@ -376,12 +447,28 @@ class SeaweedfsK8S(ops.CharmBase):
         return _S3Publisher(self, core.RELATION_NAME)
 
     def _publish(self, publication: core.Publication):
-        """Write the relation data of a bucket that exists."""
+        """Write the relation data of a bucket that exists, in one databag write."""
         relation_id, credentials = publication.relation_id, publication.credentials
-        self._s3.set_bucket(relation_id, credentials.bucket)
-        self._s3.set_endpoint(relation_id, credentials.endpoint)
-        self._s3.set_access_key(relation_id, credentials.access_key)
-        self._s3.set_secret_key(relation_id, credentials.secret_key)
+        # The s3 lib returns silently if this unit is no longer the leader; say so before the
+        # skip, so that the missing data has a trace even though the hook ends.
+        if not self.unit.is_leader():
+            logger.warning(
+                "Not writing the relation data for relation %s: this unit is no longer the "
+                "leader; the next leader writes it",
+                relation_id,
+            )
+            return
+        # One call for all four keys: the lib's setters would each repeat the leadership check
+        # and the relation lookup.
+        self._s3.update_connection_info(
+            relation_id,
+            {
+                "bucket": credentials.bucket,
+                "endpoint": credentials.endpoint,
+                "access-key": credentials.access_key,
+                "secret-key": credentials.secret_key,
+            },
+        )
 
     def _create_buckets(self, plan: core.BucketPlan) -> core.Settlement:
         """Attempt the buckets, retrying as the core says."""

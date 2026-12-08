@@ -6,6 +6,10 @@ import textwrap
 class Config:
     """Config builder for seaweedfs.
 
+    The identities are deliberate: the charm creates buckets as `anonymous` and gives the
+    relations `placeholder`; `admin` is an unused break-glass superuser. The S3 endpoint is open
+    by design: see the README.
+
     Ref: https://github.com/seaweedfs/seaweedfs/blob/master/docker/compose/s3.json
     """
 
