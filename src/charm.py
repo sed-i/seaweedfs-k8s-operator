@@ -27,6 +27,7 @@ from cosl.reconciler import all_events, observe_events
 from ops.jujucontext import JujuContext
 
 import core
+from config import Config
 from utils import create_bucket, probe_s3, wait_for_s3
 
 logger = logging.getLogger(__name__)
@@ -171,11 +172,7 @@ class SeaweedfsK8S(ops.CharmBase):
 
     def _on_data_storage_detaching(self):
         """Move the volumes of the unit to the units that stay, then leave the cluster."""
-        facts = core.DepartureFacts(
-            remaining_units=self._unit_facts.planned_units,
-            storage=self._fetch_storage(),
-        )
-        match core.plan_departure(facts, self._topology):
+        match self._plan_departure():
             case core.NothingToEvacuate():
                 pass
             case core.UnitStays() as unsupported:
@@ -188,6 +185,18 @@ class SeaweedfsK8S(ops.CharmBase):
                 self._leave(leave)
             case other:
                 assert_never(other)
+
+    def _plan_departure(self) -> core.DeparturePlan:
+        head = core.plan_departure_head(
+            self._unit_facts.planned_units, self._topology, self._unit_facts.pebble
+        )
+        if not isinstance(head, core.NeedsStorage):
+            return head
+        facts = core.DepartureFacts(
+            remaining_units=self._unit_facts.planned_units,
+            storage=self._fetch_storage(),
+        )
+        return core.plan_departure(facts, self._topology)
 
     def _fetch_storage(self) -> core.Storage:
         if isinstance(self._unit_facts.pebble, core.WaitingForPebble):
@@ -365,7 +374,10 @@ class SeaweedfsK8S(ops.CharmBase):
     def _configure_workload(self) -> core.S3Response | core.WorkloadFailed:
         """Apply the workload step: configure it, or keep it as the copies option says."""
         step = core.plan_workload(
-            self._fetch_proxy_env(), self._topology, self._unit_facts.copies
+            self._fetch_proxy_env(),
+            self._topology,
+            self._unit_facts.copies,
+            Config().build(),
         )
         match step:
             case core.WorkloadPlan() as plan:

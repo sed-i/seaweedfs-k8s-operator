@@ -96,6 +96,7 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
     Given the application has 0 planned units
     And the unit is on pod 3
     And the storage of the unit holds a volume
+    And the storage of the unit cannot be listed
     When the "data-storage-detaching" hook runs
     Then nothing is run in the workload container
 
@@ -103,6 +104,7 @@ Feature: Scaling out: units join on their own, the master and the S3 endpoint ar
     Given the application has 2 planned units
     And the unit is on pod 1
     And the storage of the unit holds a volume
+    And the storage of the unit cannot be listed
     When the "data-storage-detaching" hook runs
     Then the hook fails with "not one of the highest units"
     And nothing is run in the workload container

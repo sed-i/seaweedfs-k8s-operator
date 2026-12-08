@@ -138,6 +138,14 @@ def given_the_storage_of_the_unit_holds_an_ec_shard(state):
     (data / "config-bucket_3.ec00").touch()
 
 
+@given("the storage of the unit cannot be listed")
+def given_the_storage_of_the_unit_cannot_be_listed(monkeypatch):
+    def list_files(self, path, *, pattern=None, itself=False):
+        raise RuntimeError("the storage should not be listed")
+
+    monkeypatch.setattr("ops.model.Container.list_files", list_files)
+
+
 @given("the evacuation moves every volume off the unit")
 def given_the_evacuation_moves_every_volume_off_the_unit(monkeypatch):
     # The unit holds a volume when the hook starts, and none once the volumes were moved.

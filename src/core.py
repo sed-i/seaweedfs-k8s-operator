@@ -11,8 +11,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, assert_never
 
-from config import Config
-
 CONTAINER_NAME = "seaweedfs"
 RELATION_NAME = "s3-credentials"
 STORAGE_PATH = "/data"
@@ -330,15 +328,16 @@ class KeepWorkload:
 WorkloadStep = WorkloadPlan | KeepWorkload
 
 
-def plan_workload(proxy: ProxyEnv, topology: Topology, copies: int) -> WorkloadStep:
-    """Return the config file and pebble layer the workload should run with.
+def plan_workload(
+    proxy: ProxyEnv, topology: Topology, copies: int, config_text: str
+) -> WorkloadStep:
+    """Return the workload step: configure it with this config, or keep it as it is.
 
     Only the master depends on `copies`, which it enforces on all the data: the other units get
     the same layer whatever the number.
     """
     if topology.is_master and not _is_valid_copies(copies):
         return KeepWorkload(copies)
-    config_text = Config().build()
     # Changing the config must restart the service: the hash goes into its environment.
     config_hash = hashlib.sha512(config_text.encode()).hexdigest()
     layer_json = json.dumps(_layer(config_hash, proxy, topology, copies), sort_keys=True)
@@ -1032,9 +1031,10 @@ def unit_state(
 ) -> UnitState:
     """Return the state of the unit, given what is known about it in this hook.
 
-    A workload start failure stored by a previous hook is shown until a reconcile replaces it,
-    so that a later endpoint probe cannot hide why the last reconcile failed. A current invalid
-    copies option still comes first.
+    A workload failure from this hook is returned as it is. Otherwise, an invalid copies option
+    is returned before a failure stored by a previous hook; the stored failure is shown until a
+    reconcile replaces it, so that a later endpoint probe cannot hide why the last reconcile
+    failed.
     """
     gated = gate(unit)
     if not isinstance(gated, Ready):
@@ -1472,14 +1472,37 @@ def _volume_server(topology: Topology, ordinal: int) -> str:
     return f"{topology.pod_host(ordinal)}:{VOLUME_PORT}"
 
 
-def plan_departure(
-    facts: DepartureFacts, topology: Topology
-) -> NothingToEvacuate | UnitStays | WaitingForPebble | Evacuate | Leave:
-    """Return what the unit does about its volumes before it goes.
+@dataclass(frozen=True)
+class NeedsStorage:
+    """The departure depends on what the storage holds: fetch it and plan."""
+
+
+DepartureHead = NothingToEvacuate | UnitStays | WaitingForPebble | NeedsStorage
+DeparturePlan = NothingToEvacuate | UnitStays | WaitingForPebble | Evacuate | Leave
+
+
+def plan_departure_head(
+    remaining_units: int, topology: Topology, pebble: PebbleConnection
+) -> DepartureHead:
+    """Return what the unit does before it goes, as far as the storage does not matter.
 
     Only the highest ordinals leave, as a scale-down removes them. A unit below the planned count
     stays, so detaching its storage is not supported and fails rather than taking its volume
     server out of the cluster.
+    """
+    if remaining_units == 0:
+        return NothingToEvacuate()
+    if topology.ordinal < remaining_units:
+        return UnitStays(topology.ordinal, remaining_units)
+    if isinstance(pebble, WaitingForPebble):
+        return pebble
+    return NeedsStorage()
+
+
+def plan_departure(facts: DepartureFacts, topology: Topology) -> DeparturePlan:
+    """Return what the unit does about its volumes before it goes.
+
+    The cheap outcomes are in `plan_departure_head`; this also decides what the storage means.
 
     The units that stay are those of the ordinals below the planned units. Each is a target in
     turn, starting at the one of this unit's ordinal modulo their number, so that units that leave
@@ -1491,17 +1514,17 @@ def plan_departure(
     EC shards are moved by the same `volumeServer.evacuate`; the caller checks afterwards that
     none are left on the unit.
     """
-    remaining = facts.remaining_units
-    if remaining == 0:
-        return NothingToEvacuate()
-    if topology.ordinal < remaining:
-        return UnitStays(topology.ordinal, remaining)
     storage = facts.storage
+    pebble = WaitingForPebble() if isinstance(storage, UnknownStorage) else Connected()
+    head = plan_departure_head(facts.remaining_units, topology, pebble)
+    if not isinstance(head, NeedsStorage):
+        return head
     if isinstance(storage, UnknownStorage):
         return WaitingForPebble()
     if not storage.any:
         return plan_leave(topology)
 
+    remaining = facts.remaining_units
     me = _volume_server(topology, topology.ordinal)
     staying = tuple((topology.ordinal + i) % remaining for i in range(remaining))
     commands = (

@@ -11,8 +11,10 @@ import pytest
 from ops.pebble import Layer
 
 import core
+from config import Config
 
 PROXY = core.ProxyEnv(https="https://proxy:1", http="http://proxy:2", no_proxy="a,b")
+CONFIG_TEXT = Config().build()
 DOMAIN = "seaweedfs-k8s-endpoints.m.svc.cluster.local"
 MASTER = core.topology(f"seaweedfs-k8s-0.{DOMAIN}", "seaweedfs-k8s")
 MEMBER = core.topology(f"seaweedfs-k8s-2.{DOMAIN}", "seaweedfs-k8s")
@@ -145,7 +147,7 @@ def test_each_copy_is_on_another_server_of_the_one_rack(copies, replication):
 
 
 def workload_of(topology=MASTER, copies=1) -> core.WorkloadPlan:
-    plan = core.plan_workload(PROXY, topology, copies)
+    plan = core.plan_workload(PROXY, topology, copies, CONFIG_TEXT)
     assert isinstance(plan, core.WorkloadPlan)
     return plan
 
@@ -207,7 +209,7 @@ def test_the_other_units_do_not_depend_on_the_copies():
 
 @pytest.mark.parametrize("copies", [0, 4])
 def test_the_master_keeps_the_workload_for_an_invalid_copies(copies):
-    assert core.plan_workload(PROXY, MASTER, copies) == core.KeepWorkload(copies)
+    assert core.plan_workload(PROXY, MASTER, copies, CONFIG_TEXT) == core.KeepWorkload(copies)
 
 
 def test_workload_environment_carries_proxy_settings():
@@ -221,13 +223,15 @@ def test_workload_environment_carries_proxy_settings():
 
 def test_the_workload_no_proxy_adds_the_cluster_domain_without_model_entries():
     proxy = core.ProxyEnv(https="", http="", no_proxy="")
-    env = layer_of(core.plan_workload(proxy, MASTER, 1))["services"]["seaweedfs"]["environment"]
+    plan = core.plan_workload(proxy, MASTER, 1, CONFIG_TEXT)
+    env = layer_of(plan)["services"]["seaweedfs"]["environment"]
     assert env["no_proxy"] == f".{MASTER.domain}"
 
 
 def test_the_workload_no_proxy_does_not_repeat_the_cluster_domain():
     proxy = core.ProxyEnv(https="", http="", no_proxy=f".{MASTER.domain},a")
-    env = layer_of(core.plan_workload(proxy, MASTER, 1))["services"]["seaweedfs"]["environment"]
+    plan = core.plan_workload(proxy, MASTER, 1, CONFIG_TEXT)
+    env = layer_of(plan)["services"]["seaweedfs"]["environment"]
     assert env["no_proxy"] == f".{MASTER.domain},a"
 
 
@@ -851,6 +855,13 @@ def test_an_invalid_copies_blocks_every_unit_whatever_the_outcome():
         assert state == core.InvalidCopies(0)
 
 
+def test_a_fresh_failure_wins_over_invalid_copies_but_a_stored_one_does_not():
+    failure = core.WorkloadFailed("boom")
+
+    assert core.unit_state(unit(copies=0), failure) == failure
+    assert core.unit_state(unit(copies=0), core.NotAssessed(), "stored") == core.InvalidCopies(0)
+
+
 # --- Unit status ---------------------------------------------------------------------------
 
 
@@ -1034,6 +1045,21 @@ def departing(remaining=2, pebble=True, volumes=True, ec_shards=False):
 def test_nothing_is_moved_when_the_application_goes_away():
     facts = departing(remaining=0, pebble=False, volumes=True)
     assert core.plan_departure(facts, LEAVING) == core.NothingToEvacuate()
+
+
+def test_the_departure_head_does_not_need_the_storage_for_cheap_outcomes():
+    staying = core.topology(f"seaweedfs-k8s-1.{DOMAIN}", "seaweedfs-k8s")
+
+    assert core.plan_departure_head(0, LEAVING, core.Connected()) == core.NothingToEvacuate()
+    assert core.plan_departure_head(2, staying, core.Connected()) == core.UnitStays(1, 2)
+    assert (
+        core.plan_departure_head(2, LEAVING, core.WaitingForPebble())
+        == core.WaitingForPebble()
+    )
+
+
+def test_the_departure_head_asks_for_the_storage_when_it_matters():
+    assert core.plan_departure_head(2, LEAVING, core.Connected()) == core.NeedsStorage()
 
 
 def test_a_unit_that_stays_is_not_a_departure():
