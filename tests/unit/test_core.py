@@ -47,6 +47,48 @@ def test_a_missing_pebble_is_gated(leader):
     assert core.gate(unit(leader=leader, pebble=False)) == core.WaitingForPebble()
 
 
+# --- Hook routing --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "leader-elected",
+        "upgrade-charm",
+        "config-changed",
+        "seaweedfs-pebble-ready",
+    ],
+)
+def test_hooks_that_may_change_the_workload_reconcile_everything(hook):
+    assert core.action_for_hook(hook) == core.ReconcileAll()
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "update-status",
+        "seaweedfs-pebble-check-failed",
+        "seaweedfs-pebble-check-recovered",
+        "s3-credentials-relation-created",
+        "s3-credentials-relation-changed",
+        "s3-credentials-relation-broken",
+        "cluster-relation-joined",
+        "cluster-relation-departed",
+    ],
+)
+def test_hooks_that_may_change_the_buckets_reconcile_them(hook):
+    assert core.action_for_hook(hook) == core.ReconcileBuckets()
+
+
+def test_detaching_the_storage_starts_the_departure():
+    assert core.action_for_hook("data-storage-detaching") == core.Depart()
+
+
+@pytest.mark.parametrize("hook", ["", "install", "start", "stop", "unknown-hook"])
+def test_hooks_that_change_nothing_are_ignored(hook):
+    assert core.action_for_hook(hook) == core.IgnoreHook()
+
+
 # --- Topology ------------------------------------------------------------------------------
 
 
@@ -164,8 +206,8 @@ def test_the_other_units_do_not_depend_on_the_copies():
 
 
 @pytest.mark.parametrize("copies", [0, 4])
-def test_the_master_has_no_plan_for_an_invalid_copies(copies):
-    assert core.plan_workload(PROXY, MASTER, copies) == core.InvalidCopies(copies)
+def test_the_master_keeps_the_workload_for_an_invalid_copies(copies):
+    assert core.plan_workload(PROXY, MASTER, copies) == core.KeepWorkload(copies)
 
 
 def test_workload_environment_carries_proxy_settings():
@@ -321,6 +363,12 @@ def test_relation_data_contract():
             ),
         ),
     )
+    assert core.relation_data(plan.publications[0].credentials) == {
+        "access-key": "placeholder",
+        "bucket": "s3-credentials-4",
+        "endpoint": "http://swfs-0.svc:8333",
+        "secret-key": "placeholder",
+    }
 
 
 @pytest.mark.parametrize("name", ["default-bucket", "abc", "my.bucket-1", "a" * 63, "0a0"])
@@ -729,6 +777,12 @@ def test_a_failed_workload_is_reported_on_one_line():
     assert failure.message == (
         "Workload failed to start: cannot perform the following tasks: - Start service"
     )
+
+
+def test_a_workload_failure_tells_the_admin_to_reconcile():
+    failure = core.workload_failure("boom")
+    assert failure.reason == "boom (run reconcile to retry)"
+    assert failure.message == "Workload failed to start: boom (run reconcile to retry)"
 
 
 def test_a_failed_workload_comes_after_the_gate():

@@ -34,10 +34,6 @@ logger = logging.getLogger(__name__)
 # Every event that Juju can send to the charm: all the hook events, and the actions.
 OBSERVED_EVENTS = {*all_events, ops.ActionEvent}
 
-# A workload start failure is stored so that a later hook does not hide it behind a healthy
-# endpoint; it is shown until a reconcile replaces it.
-WORKLOAD_RETRY_HINT = " (run reconcile to retry)"
-
 
 class EvacuationError(Exception):
     """The volumes of a unit that is removed could not be moved.
@@ -89,7 +85,7 @@ class SeaweedfsK8S(ops.CharmBase):
     # Dispatch
 
     def dispatcher(self, event: ops.EventBase):
-        """Decide what to do for any Juju event, by the name of the hook (or action) being run."""
+        """Run the action or hook for this event, then show what is known about the unit."""
         context = JujuContext.from_environ()
         match context:
             case JujuContext(action_name="reconcile"):
@@ -98,46 +94,16 @@ class SeaweedfsK8S(ops.CharmBase):
             case JujuContext(action_name="shell"):
                 assert isinstance(event, ops.ActionEvent)
                 self._on_shell_action(event)
-            # The workload (config file, pebble layer, service) is restored only when it may be
-            # gone or out of date: the container restarted, a new leader, a new charm revision,
-            # or a config change (`copies` is in the layer of the master). On every other hook it
-            # is left as it is, so that what an admin does to it by hand while troubleshooting is
-            # not reverted at the next `update-status`. A layer that did not change restarts
-            # nothing. A leader can lose its lease while this hook runs; the relation-data write
-            # then returns without writing (the s3 lib checks leadership and does not raise), so
-            # the next leader's `leader-elected` writes it. The work is idempotent.
-            case JujuContext(
-                hook_name=(
-                    "leader-elected"
-                    | "upgrade-charm"
-                    | "config-changed"
-                    | "seaweedfs-pebble-ready"
-                )
-            ):
-                self._reconcile(core.ReconcileAll())
-            # The buckets and relation data are cheap and idempotent: reconcile them on the
-            # events that may change what they should be, and periodically. A unit that joins or
-            # leaves (`cluster`, a peer relation without data) changes whether the copies fit,
-            # which the status shows.
-            case JujuContext(
-                hook_name=(
-                    "update-status"
-                    | "seaweedfs-pebble-check-failed"
-                    | "seaweedfs-pebble-check-recovered"
-                    | "s3-credentials-relation-created"
-                    | "s3-credentials-relation-changed"
-                    | "s3-credentials-relation-broken"
-                    | "cluster-relation-joined"
-                    | "cluster-relation-departed"
-                )
-            ):
-                self._reconcile(core.ReconcileBuckets())
-            # The unit is removed with its storage (a scale-down): move its volumes to the units
-            # that stay.
-            case JujuContext(hook_name="data-storage-detaching"):
-                self._on_data_storage_detaching()
             case _:
-                pass
+                match core.action_for_hook(context.hook_name):
+                    case core.ReconcileAll() | core.ReconcileBuckets() as scope:
+                        self._reconcile(scope)
+                    case core.Depart():
+                        self._on_data_storage_detaching()
+                    case core.IgnoreHook():
+                        pass
+                    case other:
+                        assert_never(other)
 
         self._update_unit_status()
 
@@ -350,13 +316,13 @@ class SeaweedfsK8S(ops.CharmBase):
         # Of a relation that is going away, the data of the other side may already be gone.
         if not relation.active or relation.app is None:
             return ""
-        return relation.data[relation.app].get("bucket", "")
+        return relation.data[relation.app].get(core.S3_BUCKET_KEY, "")
 
     def _fetch_published_bucket(self, relation: ops.Relation) -> str:
         # What the relation data tells the requirer now, if anything.
         if not relation.active:
             return ""
-        return relation.data[self.app].get("bucket", "")
+        return relation.data[self.app].get(core.S3_BUCKET_KEY, "")
 
     def _unit_state(self) -> core.UnitState:
         return core.unit_state(
@@ -393,22 +359,30 @@ class SeaweedfsK8S(ops.CharmBase):
             self._outcome = core.judge_serving(answer)
 
     def _configure_workload(self) -> core.S3Response | core.WorkloadFailed:
-        """Push the config, add the pebble layer, replan, and wait until S3 answers."""
-        plan = core.plan_workload(self._fetch_proxy_env(), self._topology, self._unit_facts.copies)
-        if isinstance(plan, core.InvalidCopies):
-            # A typo must not drop copies: the master keeps running as it is, and the unit status
-            # says why. The buckets are still reconciled, from what the workload answers now.
-            return probe_s3()
+        """Apply the workload step: configure it, or keep it as the copies option says."""
+        step = core.plan_workload(
+            self._fetch_proxy_env(), self._topology, self._unit_facts.copies
+        )
+        match step:
+            case core.WorkloadPlan() as plan:
+                return self._apply_workload(plan)
+            case core.KeepWorkload():
+                # The workload is untouched; reconcile the buckets from what it answers now.
+                return probe_s3()
+            case other:
+                assert_never(other)
 
+    def _apply_workload(self, plan: core.WorkloadPlan) -> core.S3Response | core.WorkloadFailed:
+        """Push the config, add the pebble layer, replan, and wait until S3 answers."""
         self._container.push(core.CONFIG_PATH, plan.config_text, make_dirs=True)
         self._container.add_layer(core.CONTAINER_NAME, plan.layer_json, combine=True)
         try:
             self._container.replan()
         except ops.pebble.ChangeError as e:
             logger.warning("The workload failed to start: %s", e)
-            reason = f"{e.err}{WORKLOAD_RETRY_HINT}"
-            self._stored.workload_failure = reason
-            return core.WorkloadFailed(reason)
+            failure = core.workload_failure(e.err)
+            self._stored.workload_failure = failure.reason
+            return failure
         if self._stored.workload_failure is not None:
             self._stored.workload_failure = None
         self.unit.set_workload_version(self._fetch_workload_version().label)
@@ -460,15 +434,7 @@ class SeaweedfsK8S(ops.CharmBase):
             return
         # One call for all four keys: the lib's setters would each repeat the leadership check
         # and the relation lookup.
-        self._s3.update_connection_info(
-            relation_id,
-            {
-                "bucket": credentials.bucket,
-                "endpoint": credentials.endpoint,
-                "access-key": credentials.access_key,
-                "secret-key": credentials.secret_key,
-            },
-        )
+        self._s3.update_connection_info(relation_id, core.relation_data(credentials))
 
     def _create_buckets(self, plan: core.BucketPlan) -> core.Settlement:
         """Attempt the buckets, retrying as the core says."""

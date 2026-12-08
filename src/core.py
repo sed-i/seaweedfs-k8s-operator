@@ -120,6 +120,62 @@ class ReconcileBuckets:
 Scope = ReconcileAll | ReconcileBuckets
 
 
+@dataclass(frozen=True)
+class Depart:
+    """The unit is removed with its storage: move its volumes, then leave the cluster."""
+
+
+@dataclass(frozen=True)
+class IgnoreHook:
+    """The hook learns nothing and changes nothing the charm owns."""
+
+
+HookAction = ReconcileAll | ReconcileBuckets | Depart | IgnoreHook
+
+
+def action_for_hook(hook_name: str) -> HookAction:
+    """Return what the charm does in a hook, from the name of the hook.
+
+    The workload (config file, pebble layer, service) is restored only when it may be gone or out
+    of date: the container restarted, a new leader, a new charm revision, or a config change
+    (`copies` is in the layer of the master). On every other hook it is left as it is, so that
+    what an admin does to it by hand while troubleshooting is not reverted at the next
+    `update-status`. A layer that did not change restarts nothing. A leader can lose its lease
+    while this hook runs; the relation-data write then returns without writing (the s3 lib checks
+    leadership and does not raise), so the next leader's `leader-elected` writes it. The work is
+    idempotent.
+
+    The buckets and relation data are cheap and idempotent: they are reconciled on the hooks that
+    may change them, and periodically. A unit that joins or leaves (`cluster`, a peer relation
+    without data) changes whether the copies fit, which the status shows.
+
+    Actions are handled by the shell before this table.
+    """
+    match hook_name:
+        case (
+            "leader-elected"
+            | "upgrade-charm"
+            | "config-changed"
+            | "seaweedfs-pebble-ready"
+        ):
+            return ReconcileAll()
+        case (
+            "update-status"
+            | "seaweedfs-pebble-check-failed"
+            | "seaweedfs-pebble-check-recovered"
+            | "s3-credentials-relation-created"
+            | "s3-credentials-relation-changed"
+            | "s3-credentials-relation-broken"
+            | "cluster-relation-joined"
+            | "cluster-relation-departed"
+        ):
+            return ReconcileBuckets()
+        case "data-storage-detaching":
+            return Depart()
+        case _:
+            return IgnoreHook()
+
+
 # ---------------------------------------------------------------------------------------------
 # Topology: where the unit is in the cluster
 # ---------------------------------------------------------------------------------------------
@@ -260,16 +316,28 @@ class WorkloadPlan:
     layer_json: str  # deep-sorted, so that an unchanged layer never restarts the workload
 
 
-def plan_workload(
-    proxy: ProxyEnv, topology: Topology, copies: int
-) -> WorkloadPlan | InvalidCopies:
+@dataclass(frozen=True)
+class KeepWorkload:
+    """Leave the running workload as it is, because the copies option is out of range.
+
+    The master keeps running as it was, so a typo never drops copies. The buckets are still
+    reconciled, from what the workload answers now.
+    """
+
+    copies: int
+
+
+WorkloadStep = WorkloadPlan | KeepWorkload
+
+
+def plan_workload(proxy: ProxyEnv, topology: Topology, copies: int) -> WorkloadStep:
     """Return the config file and pebble layer the workload should run with.
 
     Only the master depends on `copies`, which it enforces on all the data: the other units get
     the same layer whatever the number.
     """
     if topology.is_master and not _is_valid_copies(copies):
-        return InvalidCopies(copies)
+        return KeepWorkload(copies)
     config_text = Config().build()
     # Changing the config must restart the service: the hash goes into its environment.
     config_hash = hashlib.sha512(config_text.encode()).hexdigest()
@@ -434,6 +502,13 @@ class BucketFacts:
     relations: tuple[RelationFact, ...]
 
 
+# The keys of the s3-credentials relation data.
+S3_BUCKET_KEY = "bucket"
+S3_ENDPOINT_KEY = "endpoint"
+S3_ACCESS_KEY = "access-key"
+S3_SECRET_KEY = "secret-key"
+
+
 @dataclass(frozen=True)
 class S3Credentials:
     """The relation data of one relation: where its bucket is, and how to get in."""
@@ -442,6 +517,16 @@ class S3Credentials:
     access_key: str
     secret_key: str
     bucket: str
+
+
+def relation_data(credentials: S3Credentials) -> dict[str, str]:
+    """Return the relation data that gives a requirer its bucket, sorted by key."""
+    return {
+        S3_ACCESS_KEY: credentials.access_key,
+        S3_BUCKET_KEY: credentials.bucket,
+        S3_ENDPOINT_KEY: credentials.endpoint,
+        S3_SECRET_KEY: credentials.secret_key,
+    }
 
 
 @dataclass(frozen=True)
@@ -820,6 +905,14 @@ class WorkloadFailed:
     def message(self) -> str:
         """Return the text to show to the admin, on one line."""
         return f"Workload failed to start: {' '.join(self.reason.split())}"
+
+
+WORKLOAD_RETRY_HINT = " (run reconcile to retry)"
+
+
+def workload_failure(reason: str) -> WorkloadFailed:
+    """Return the failure to show for a workload that did not start, with how to retry it."""
+    return WorkloadFailed(f"{reason}{WORKLOAD_RETRY_HINT}")
 
 
 # `WorkloadFailed`, `NotAssessed` and `NotServing` do double duty: they are what the hook
