@@ -19,43 +19,34 @@ links:
   issues: https://github.com/sed-i/seaweedfs-k8s-operator/issues
 
 # (Required)
-summary: A stand-in for s3-integrator + (micro)ceph for testing purposes.
+summary: SeaweedFS-based S3 storage for home labs.
 
 # (Required)
 description: |
   ## Purpose
-  This charm is intended to use as a stand-in for s3-integrator + (micro)ceph for testing purposes.
-  When testing charms, instead of deploying (micro)ceph, s3-integrator, setting config options and
-  running the sync-credentials action, this charm mimics the s3 relation interface and provides an
-  s3 endpoint.
+  SeaweedFS-based S3 storage for home labs. Deploy it, relate it to any charm that needs an S3
+  bucket (mimir, loki, tempo, ...), and it creates the bucket and hands the endpoint and
+  credentials over the `s3` relation interface. There is no (micro)ceph to deploy, no
+  s3-integrator to configure and no `sync-credentials` action to run.
+
+  Things to know before relying on it:
+  - Scales out: every unit adds storage; unit 0 runs the SeaweedFS master and serves the S3
+    endpoint the relations get. The `copies` option sets how many units hold each piece of data
+    (1 by default: a unit whose storage is lost takes its data with it). Removing units first
+    moves their data to the units that stay.
+  - The credentials do not protect the data. The S3 endpoint (port 8333, plain HTTP) lets anyone
+    who can reach it list, read, write and delete every bucket without credentials: the
+    `anonymous` identity of its S3 config may do everything, and the charm itself creates the
+    buckets that way. A request that carries credentials is checked, so a wrong key is refused
+    while none is accepted. Every requirer gets the same pair, `placeholder`. Keep the unit on a
+    network you trust.
+  - The data lives on the `data` storage of each unit, which is 1 GiB unless you ask for more
+    when deploying: `juju deploy seaweedfs-k8s --storage data=<size>`.
 
   ## Compared to s3-integrator
-  ### Relation data
-  This charm does not use the s3 library. Instead, it renderes the relation data itself.
-  For a related charm, relation data may look like this:
-
-  ```yaml
-    - relation-id: 7
-      endpoint: s3
-      related-endpoint: s3-credentials
-      application-data:
-        access-key: placeholder
-        bucket: s3-credentials-7
-        endpoint: http://swfs-0.swfs-endpoints.welcome-k8s.svc.cluster.local:8333
-        secret-key: placeholder
-  ```
-
-  Note that the bucket name is automatically derived from the relation id. No config options needed.
-
-  ### Bucket name
-  In the past there has been some confusion about who decides on the bucket name - the requesting charm
-  (e.g. mimir, loki, tempo), or the s3-integrator charm. It seems like everyone agrees now that it's the
-  s3-integrator where the bucket name should be set (via config option).
-
-  In this charm, the same principle holds, but there is no config option for bucket name, because:
-  1. For testing purposes, we don't care that the bucket name is not fixed.
-  2. This way we could relate multiple charms to the same seaweedfs charm, unlike s3-integrator where each
-     app (mimir, loki, tempo) have their own s3-integrator due to different bucket names.
+  The relation data this charm writes, and who decides on the bucket name, are described in the
+  [README](https://github.com/sed-i/seaweedfs-k8s-operator#compared-to-s3-integrator). The rules
+  for bucket names are in the description of the `bucket` config option.
 
 # (Required for 'charm' type)
 platforms:
@@ -71,6 +62,11 @@ parts:
       craftctl default
       git describe --always > $CRAFT_PART_INSTALL/version
 
+# The charm libraries in lib/, as `charmcraft fetch-libs` restores them.
+charm-libs:
+  - lib: data_platform_libs.s3
+    version: "0"
+
 # (Optional) Configuration options for the charm
 # This config section defines charm config options, and populates the Configure
 # tab on Charmhub.
@@ -80,10 +76,83 @@ config:
   options:
     bucket:
       type: string
-      default: "default-bucket"
       description: |
-        This config option does nothing, because currently the bucket name
-        is prescribed by the relation id.
+        Name of the bucket that every relation gets, whatever bucket its requirer asks for. It
+        takes precedence over everything else, because it is what the admin wants. If it is not
+        set, each relation gets the bucket its requirer asks for or, if it asks for none,
+        `s3-credentials-<relation id>`.
+
+        The leader unit creates the bucket if it does not exist. It also creates the buckets the
+        requirers ask for, and `s3-credentials-<relation id>` for each relation, which is a name
+        to count on. Changing this option creates the new bucket; it does not delete or rename
+        the old one.
+
+        The name must be a valid S3 bucket name: 3-63 lowercase letters, digits, hyphens or
+        dots, starting and ending with a letter or digit. An invalid value puts the unit in
+        blocked status; the relations then get the bucket they ask for, or the one named after
+        them. When this option is set to a valid name, it takes precedence over the bucket a
+        relation asks for: an invalid bucket in a relation's data is then only logged, because
+        it does not decide what the relation gets. Without this option, an invalid bucket a
+        relation asks for still blocks the unit.
+
+        When a bucket that a relation was to get cannot be created, the relation data is left as
+        it was: the relation keeps the bucket it already had. The unit status says the new bucket
+        is not in effect and that the relations still use their previous buckets.
+
+    copies:
+      type: int
+      default: 1
+      description: |
+        How many copies of the data the cluster keeps, each on a different unit: 1, 2 or 3.
+
+        With 1, each piece of data is on one unit only: adding units adds space, and a unit whose
+        storage is lost takes its data with it. With 2 or 3, every write goes to that many units
+        and succeeds only once all of them have it. Reads go on with a unit down, and so do writes
+        while at least that many units are up: with a unit down, only if the application has more
+        units than copies.
+
+        It applies to all the data, not only to what is written next. The master's maintenance
+        run, about every 17 minutes, adds one missing copy per volume and run and removes surplus
+        copies; it also keeps making again the copies that were lost. Changing 1 to 3 on existing
+        volumes can therefore take two runs, up to ~34 minutes. A change restarts the master,
+        which restarts that countdown. It needs at least as many planned units (pending ones
+        included): with fewer, the units are blocked as a goal-state warning, and the master
+        still asks for the copies, so writes may fail until the units join. An invalid value
+        blocks the units and leaves the master as it was.
+
+        A copy only protects against losing a unit's storage if the units' storage is on different
+        disks. Replication set per bucket with `fs.configure` is not kept: the master gives every
+        volume this number of copies.
+
+        Erasure-coded volumes are outside this option: the master's repair script does not
+        change them, and their 10+4 parity protects them. A unit that is removed still moves its
+        EC shards to the units that stay; if any remain, the hook fails and logs how to move or
+        delete them.
+
+actions:
+  reconcile:
+    description: |
+      Recreate the world: re-run the full reconcile logic (workload config, pebble layer,
+      buckets, relation data) from scratch, regardless of which event triggered it.
+  shell:
+    description: |
+      Run weed shell commands against the master on unit 0 (port 9333) and the filer of the unit
+      it runs on (port 8888), and return what they print, e.g. `fs.tree /buckets` or
+      `s3.bucket.list`. Run `help` for the list of commands. Several commands, one per line, run
+      in a single session, so that `lock` holds for the commands after it. The results are
+      `output`, what the commands print, and `messages`, what they say on stderr (errors,
+      mostly), if anything. Tabs are expanded to spaces and trailing spaces dropped, so that
+      `juju run` prints lines.
+
+      The charm does not observe or reconcile what you run here. Commands that change the
+      cluster (`ec.encode`, `volumeServer.*`, `volume.*`, `s3.bucket.delete`, `fs.rm`, `lock`)
+      can invalidate the assumptions behind the unit status, `copies` and scale-down; the charm
+      will not repair or reverse them. Use for inspection unless you know the consequences.
+    params:
+      command:
+        type: string
+        description: The weed shell command(s) to run, one per line.
+    required: [command]
 
 # The containers and resources metadata apply to Kubernetes charms only.
 # See https://juju.is/docs/sdk/metadata-reference for a checklist and guidance.
@@ -113,8 +182,14 @@ resources:
     # The upstream-source field is ignored by Juju. It is included here as a reference
     # so the integration testing suite knows which image to deploy during testing. This field
     # is also used by the 'canonical/charming-actions' Github action for automated releasing.
-    upstream-source: chrislusf/seaweedfs:3.97
+    upstream-source: chrislusf/seaweedfs:4.56
 
 provides:
   s3-credentials:
     interface: s3
+
+# Carries no data: it only makes Juju tell the units when a unit joins or leaves, as whether the
+# copies fit depends on the number of units.
+peers:
+  cluster:
+    interface: seaweedfs_peers

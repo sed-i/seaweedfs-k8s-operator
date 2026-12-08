@@ -1,0 +1,35 @@
+# Mimir, with seaweedfs as its S3 storage.
+
+bundle: kubernetes
+applications:
+  mc:
+    charm: mimir-coordinator-k8s
+    channel: 2.17/edge
+    revision: 136
+    base: ubuntu@26.04/stable
+    resources:
+      nginx-image: 16
+      nginx-prometheus-exporter-image: 5
+    scale: 1
+    trust: true
+  mw:
+    charm: mimir-worker-k8s
+    channel: 2.17/edge
+    revision: 115
+    base: ubuntu@26.04/stable
+    resources:
+      mimir-image: 18
+    scale: 1
+    options:
+      role-all: true
+    trust: true
+  swfs:
+    charm: seaweedfs-k8s
+    channel: edge
+    base: ubuntu@24.04/stable
+    scale: 1
+relations:
+- - mc:mimir-cluster
+  - mw:mimir-cluster
+- - mc:s3
+  - swfs:s3-credentials
