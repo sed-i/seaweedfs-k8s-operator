@@ -69,37 +69,51 @@ The rules for choosing, creating and validating bucket names (what the leader un
 invalid name does) are in the description of the `bucket` config option, in
 [charmcraft.yaml](charmcraft.yaml) or with `juju config swfs`.
 
+## The SeaweedFS master, unit 0, and the leader
+These are three different things:
+
+| Role | What it is | Where | What it does |
+|---|---|---|---|
+| The SeaweedFS master | a `weed` process | unit 0 only | assigns file ids, places and grows volumes, enforces `copies` |
+| Unit 0 | the pod of ordinal 0 in the StatefulSet | `<app>-0.<domain>` | runs the master, a volume server, a filer and the S3 gateway the relations use |
+| The Juju leader | an application role in the model | any unit, and it can change | creates the buckets and writes the relation data |
+
+Only unit 0 runs the master. Every other unit runs a volume server, a filer and the S3 gateway,
+with `-master=false`, and reports to `<app>-0.<domain>:9333`; those units are not master
+candidates, so no election can move the master to another unit. `-master.electionTimeout 1s` is
+passed to unit 0 alone: it covers the single master re-electing itself after a restart, nothing
+more. The charm derives the master's address from the application name and ordinal 0, not from
+what the units report; it never asks SeaweedFS who the master is.
+
+A reschedule, a node drain or a refresh replaces the pod, not the unit: the StatefulSet brings
+back the same pod name, network identity and `data` storage, and that pod is the master again.
+Until it is back, there is no master at all: the cluster cannot assign file ids or grow volumes,
+and the S3 endpoint the relations get is down, so S3 is unavailable. That is unit 0's single
+point of failure, not a failover that another unit covers. The other units keep their volumes,
+and the filer of every unit holds a full copy of the metadata of the buckets. One master is
+upstream's recommendation ("One master is fine"); more masters would not help here, as the
+endpoint the relations use is on unit 0 anyway.
+
+Unit 0 cannot be removed on its own: Juju removes the highest units first.
+
+The leader is unrelated to the master and to unit 0. Whichever unit holds the application
+leadership creates the buckets and writes the relation data, and the endpoint the related charms
+get is the S3 gateway of unit 0, whichever unit is the leader. A newly elected leader reconciles
+the workload, the buckets and the relation data on `leader-elected`. Juju guarantees it
+leadership for only about 30 seconds from that event, while the reconcile can wait 30 seconds for
+the S3 endpoint and retry bucket creation. If the lease expires before the relation data is
+written, the write is skipped: the s3 library checks leadership and returns without raising. The
+charm logs a warning when it notices it is no longer leader; the hook still ends, and the
+relation data stays missing until the next leader's `leader-elected` writes it. Bucket creation
+is anonymous and idempotent, so the repeat is harmless.
+
 ## Scaling
 `juju scale-application swfs 3` adds units, which join the cluster on their own.
 `juju scale-application swfs 2` removes the highest unit, after its data has moved to the units
 that stay.
 
-### What runs where
-- Unit 0 runs the SeaweedFS master, a volume server, a filer and the S3 gateway. The endpoint the
-  related charms get is the S3 gateway of unit 0, whichever unit is the leader.
-- Every other unit runs a volume server, a filer and the S3 gateway, and reports to the master on
-  unit 0.
-- The leader, whichever unit it is, creates the buckets and writes the relation data.
-- The units are peers on the `cluster` relation, which carries no data: when a unit joins or
-  leaves, the others check again that the copies fit, and show it in their status.
-
-A newly elected leader reconciles the workload, the buckets and the relation data on
-`leader-elected`. Juju guarantees it leadership for only about 30 seconds from that event, while
-the reconcile can wait 30 seconds for the S3 endpoint and retry bucket creation. If the lease
-expires before the relation data is written, the write is skipped: the s3 library checks
-leadership and returns without raising. The charm logs a warning when it notices it is no longer
-leader; the hook still ends, and the relation data stays missing until the next leader's
-`leader-elected` writes it. Bucket creation is anonymous and idempotent, so the repeat is
-harmless.
-
-Unit 0 cannot be removed on its own: Juju removes the highest units first.
-
-Unit 0 is the single point of failure. While its pod is down (rescheduled, its node drained,
-restarted by a refresh), there is no master to assign file ids or to grow volumes, and the S3
-endpoint of the relations is down, so S3 is unavailable until Kubernetes brings pod 0 back with
-its storage. The other units keep their volumes, and the filer of every unit holds a full copy of
-the metadata of the buckets. One master is upstream's recommendation ("One master is fine"); more
-masters would not help here, as the endpoint the relations use is on unit 0 anyway.
+The units are peers on the `cluster` relation, which carries no data: when a unit joins or
+leaves, the others check again that the copies fit, and show it in their status.
 
 ### Copies
 The `copies` config option (1 to 3, 1 by default) is how many units hold each piece of data. The

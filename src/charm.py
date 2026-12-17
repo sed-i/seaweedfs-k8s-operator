@@ -7,10 +7,6 @@
 This module is the imperative shell: it fetches facts from the outside world (Juju, Pebble, the
 S3 endpoint, the environment), hands them to the functional core in `core.py`, and applies what
 comes back. Decisions live in the core; keep them out of here.
-
-Every unit runs the workload; the master runs on pod 0 (see `core.Topology`). Only the leader
-reconciles the buckets and the relation data. A unit that is removed moves its volumes to the
-units that stay first (see `core.plan_departure`).
 """
 
 import json
@@ -22,12 +18,12 @@ from time import sleep
 from typing import NoReturn, assert_never
 
 import ops
-from charms.data_platform_libs.v0.s3 import S3Provider
 from cosl.reconciler import all_events, observe_events
 from ops.jujucontext import JujuContext
 
 import core
 from config import Config
+from data_platform_libs_s3_shim import S3Publisher
 from utils import create_bucket, probe_s3, wait_for_s3
 
 logger = logging.getLogger(__name__)
@@ -42,30 +38,6 @@ class EvacuationError(Exception):
     The hook fails, so that Juju keeps the unit and its storage, and retries it with the model's
     default `automatically-retry-hooks=true`; with that disabled, an admin has to `juju resolve`.
     """
-
-
-class _S3Publisher(S3Provider):
-    """The s3 lib's provider, for its databag writer only: without the observer it would add.
-
-    The charm reconciles the relation data itself, on every event that may change it (see
-    `SeaweedFSK8S.dispatcher`). The lib's `relation_changed` observer would only write a `data`
-    bookkeeping key into our databag and emit `credentials_requested`, which nothing observes;
-    this charm intentionally avoids avoidable observers, towards ops-free charm libraries.
-
-    This bypasses `S3Provider.__init__` and relies on `update_connection_info` using only
-    `local_unit` (the leadership check), `charm.model` and `local_app` (the relation lookup and
-    write) and `relation_name`. The attributes are set below as the lib does. Re-check this when
-    fetching a newer lib; the relation data contract test catches a change in the keys written.
-    """
-
-    def __init__(self, charm: ops.CharmBase, relation_name: str):
-        # Skip `S3Provider.__init__`, which registers the observer: initialize the `ops.Object`,
-        # then set the state `update_connection_info` reads, as the lib does.
-        super(S3Provider, self).__init__(charm, relation_name)
-        self.charm = charm
-        self.local_app = charm.model.app
-        self.local_unit = charm.unit
-        self.relation_name = relation_name
 
 
 class SeaweedfsK8S(ops.CharmBase):
@@ -432,9 +404,9 @@ class SeaweedfsK8S(ops.CharmBase):
         return settlement
 
     @cached_property
-    def _s3(self) -> _S3Publisher:
+    def _s3(self) -> S3Publisher:
         # Created on first use, while publishing; once per hook, as ops allows only one.
-        return _S3Publisher(self, core.RELATION_NAME)
+        return S3Publisher(self, core.RELATION_NAME)
 
     def _publish(self, publication: core.Publication):
         """Write the relation data of a bucket that exists, in one databag write."""
