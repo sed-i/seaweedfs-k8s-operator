@@ -128,9 +128,18 @@ def test_scaling_down_keeps_every_object(juju: jubilant.Juju, address: str):
     )
     objects_are_read_back()
 
-    # Below the copies, the units are blocked: lower them first, as the README says.
+    # Below the copies, the units are blocked: lower them first, as the README says. Wait until
+    # the master has restarted with copies=1: removing a unit while it does leaves the
+    # evacuation without the master it reports to.
     juju.config(APP, {"copies": 1})
-    juju.wait(jubilant.all_active, error=jubilant.any_error)
+    wait_until(
+        lambda: "-master.defaultReplication=000" in master_plan(juju),
+        "copies=1 to reach the layer of the master",
+    )
+    juju.wait(
+        lambda status: jubilant.all_active(status) and jubilant.all_agents_idle(status),
+        error=jubilant.any_error,
+    )
     juju.remove_unit(APP, num_units=1)
     juju.wait(
         lambda status: len(status.apps[APP].units) == 1 and jubilant.all_active(status),
